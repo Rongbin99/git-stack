@@ -12,11 +12,12 @@ info() { printf '  → %s\n' "$*"; }
 
 if [[ -f "$ZSHRC" ]] && grep -Fq "$MARKER_BEGIN" "$ZSHRC"; then
   tmp=$(mktemp)
-  awk -v begin="$MARKER_BEGIN" -v end="$MARKER_END" '
-    $0 == begin { skip=1; next }
-    $0 == end { skip=0; next }
-    !skip { print }
-  ' "$ZSHRC" > "$tmp"
+  skip=0
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    if [[ "$line" == "$MARKER_BEGIN" ]]; then skip=1; continue; fi
+    if [[ "$line" == "$MARKER_END" ]]; then skip=0; continue; fi
+    (( skip )) || printf '%s\n' "$line"
+  done < "$ZSHRC" > "$tmp"
   mv "$tmp" "$ZSHRC"
   ok "Removed git-stack block from $ZSHRC"
 else

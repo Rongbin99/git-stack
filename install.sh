@@ -75,14 +75,22 @@ EOF
 
   touch "$ZSHRC"
   if grep -Fq "$MARKER_BEGIN" "$ZSHRC" 2>/dev/null; then
-    # Refresh existing block in place
-    local tmp
+    # Refresh existing block in place. Done in bash rather than awk because BSD
+    # awk rejects newlines in -v assignments.
+    local tmp line skip=0
     tmp=$(mktemp)
-    awk -v begin="$MARKER_BEGIN" -v end="$MARKER_END" -v repl="$block" '
-      $0 == begin { print repl; skip=1; next }
-      $0 == end { skip=0; next }
-      !skip { print }
-    ' "$ZSHRC" > "$tmp"
+    while IFS= read -r line || [[ -n "$line" ]]; do
+      if [[ "$line" == "$MARKER_BEGIN" ]]; then
+        printf '%s\n' "$block"
+        skip=1
+        continue
+      fi
+      if [[ "$line" == "$MARKER_END" ]]; then
+        skip=0
+        continue
+      fi
+      (( skip )) || printf '%s\n' "$line"
+    done < "$ZSHRC" > "$tmp"
     mv "$tmp" "$ZSHRC"
     ok "Updated existing git-stack block in $ZSHRC"
   elif grep -Eq 'source .*/git-stack\.zsh' "$ZSHRC" 2>/dev/null; then
