@@ -780,15 +780,54 @@ _gt_ai_fill_prs() {
   done
 }
 
+# 0 only if every branch has a PR whose base already equals its gtparent.
+_gt_bases_already_correct() {
+  local br want got
+  for br in "$@"; do
+    want=$(git config --get branch.$br.gtparent 2>/dev/null)
+    [[ -n "$want" ]] || return 1
+    got=$(gh pr view "$br" --json baseRefName -q .baseRefName 2>/dev/null) || return 1
+    [[ "$got" == "$want" ]] || return 1
+  done
+  return 0
+}
+
+# `gh stack link` refuses to shrink a stack, so a merged/closed PR still listed
+# in the remote stack blocks every future link. Explain rather than flail.
+_gt_explain_stack_drift() {
+  local out=$1; shift
+  local -a extras
+  local n info
+  extras=(${(f)"$(print -r -- "$out" | grep -o 'would remove #[0-9][0-9]*' | grep -o '[0-9][0-9]*')"})
+  print -- "⚠️  GitHub's stack contains PR(s) that aren't in your local stack:"
+  for n in $extras; do
+    info=$(gh pr view "$n" --json state,headRefName -q '.state + "  " + .headRefName' 2>/dev/null)
+    print -- "     #$n  ${info:-unknown}"
+  done
+  if _gt_bases_already_correct "$@"; then
+    print -- "   Your PR bases on GitHub already match your local stack — nothing to change."
+  else
+    print -- "   PR bases still need updating."
+  fi
+  print -- "   To rebuild the stack without them:  gh stack unstack   (then: gt ss)"
+}
+
 _gt_submit_fallback_prs() {
   local publish=$1; shift
-  local br base
+  local br base out rc
   for br in "$@"; do
     base=$(git config --get branch.$br.gtparent)
     if gh pr view "$br" >/dev/null 2>&1; then
-      gh pr edit "$br" --base "$base" >/dev/null
-      (( publish )) && gh pr ready "$br" >/dev/null 2>&1
-      print -- "↻ updated PR for $br (base $base)"
+      out=$(gh pr edit "$br" --base "$base" 2>&1)
+      rc=$?
+      if (( rc == 0 )); then
+        (( publish )) && gh pr ready "$br" >/dev/null 2>&1
+        print -- "↻ updated PR for $br (base $base)"
+      elif print -r -- "$out" | grep -q 'part of a stack'; then
+        print -- "⚠️  $br: PR belongs to a GitHub stack — its base can't be set with 'gh pr edit'."
+      else
+        print -- "⚠️  $br: could not set base to '$base' — $(print -r -- "$out" | head -n1)"
+      fi
     else
       if (( publish )); then
         gh pr create --head "$br" --base "$base" --fill
@@ -864,17 +903,28 @@ _gt_submit() {
   fi
 
   # Prefer GitHub Stacked PRs UI via gh stack link (BYO local tooling)
-  if gh stack link --help >/dev/null 2>&1; then
+  if gh stack link --help >/dev/null 2>&1 && (( ${#chain} >= 2 )); then
     print -- "→ linking GitHub Stack (bottom → top): ${(j: :)chain}"
     local -a link_args=()
     (( publish )) && link_args+=(--open)
     link_args+=(--base "$trunk")
-    if gh stack link "${link_args[@]}" -- "${chain[@]}"; then
+    local link_out link_rc
+    link_out=$(gh stack link "${link_args[@]}" -- "${chain[@]}" 2>&1)
+    link_rc=$?
+    [[ -n "$link_out" ]] && print -r -- "$link_out"
+    if (( link_rc == 0 )); then
       print -- "✅ Stack linked on GitHub. Open any PR to see the stack map."
       (( ai )) && _gt_ai_fill_prs $chain
       return 0
     fi
+    if print -r -- "$link_out" | grep -q 'would remove #'; then
+      _gt_explain_stack_drift "$link_out" $chain
+      (( ai )) && _gt_ai_fill_prs $chain
+      return 1
+    fi
     print -- "⚠️  gh stack link failed — falling back to plain PRs."
+  elif (( ${#chain} < 2 )); then
+    print -- "(single branch — no stack to link)"
   else
     print -- "(gh stack not installed — using plain PRs; install: gh extension install github/gh-stack)"
   fi
