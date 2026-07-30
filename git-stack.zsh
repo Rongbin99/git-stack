@@ -385,14 +385,15 @@ _gt_parse_flags() {
 }
 
 # Would the `git commit` below have something to commit? Called BEFORE `git add
-# -A`, so with -a the question is about the worktree (untracked files included,
-# since -A would stage them) rather than the index.
+# -A`, so with -a it must also account for what -A would stage. `git add -A -n`
+# is a dry run: it mutates nothing, and unlike `git status --porcelain` it reports
+# only what git can actually stage. A submodule with dirty content but an
+# unchanged gitlink shows up in status yet stages nothing, so committing it would
+# never reach an editor and must not be refused.
 _gt_pending_commit() {
-  if (( _gt_all )); then
-    [[ -n "$(git status --porcelain 2>/dev/null)" ]]
-  else
-    ! git diff --cached --quiet 2>/dev/null
-  fi
+  git diff --cached --quiet 2>/dev/null || return 0
+  (( _gt_all )) || return 1
+  [[ -n "$(git add -A -n 2>/dev/null)" ]]
 }
 
 _gt_create() {
@@ -416,7 +417,7 @@ _gt_create() {
   # here. `gt c <name>` with nothing to commit is still allowed: it deliberately
   # makes an empty branch to commit into later.
   if (( ! _gt_msg_set )) && ! _gt_have_tty && _gt_pending_commit; then
-    _gt_err "gt c: refusing to commit staged changes without a message."
+    _gt_err "gt c: refusing to commit without a message."
     _gt_err "  No TTY here, so git cannot open an editor."
     _gt_err "  Run: gt c $name -m \"your message\""
     return $GT_EX_NEEDS_INPUT

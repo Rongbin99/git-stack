@@ -106,8 +106,13 @@ install_bin() {
 
   case ":$PATH:" in
     *":$BIN_DIR:"*) ;;
-    *) warn "$BIN_DIR is not on your PATH — add it so agents/scripts can run gt"
-       info "echo 'export PATH=\"\$PATH:$BIN_DIR\"' >> $ZSHRC"
+    *) # Off PATH leaves `gt` exactly as unreachable for scripts and agents as a
+       # shadowed link, so it reports the same way — with its own message, since
+       # the remedy is different.
+       warn "$BIN_DIR is not on your PATH — scripts and agents cannot run gt yet"
+       info "Add it: echo 'export PATH=\"\$PATH:$BIN_DIR\"' >> $ZSHRC"
+       info "Until then, scripts must call this tool by path: $link"
+       STATUS=1
        return 0 ;;
   esac
 
@@ -279,7 +284,7 @@ main() {
   info "Uninstall:          $INSTALL_DIR/uninstall.sh"
   if [[ "$STATUS" != 0 ]]; then
     echo
-    warn "Installed, but 'gt' is not reachable as expected (see above) — exiting $STATUS"
+    warn "Installed, but 'gt' is not reachable for scripts (see above) — exiting $STATUS"
   fi
   return "$STATUS"
 }

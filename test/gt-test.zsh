@@ -32,7 +32,8 @@ typeset -g REPO=${0:A:h:h}
 typeset -g VERBOSE=0
 [[ "${1:-}" == (-v|--verbose) ]] && VERBOSE=1
 
-typeset -g WORK PREFIX BIN BIN_ALT BIN_PATHED SHADOWBIN ZDOT TESTREPO FAKEBIN PYTHON
+typeset -g WORK PREFIX BIN BIN_ALT BIN_PATHED BIN_NOPATH SHADOWBIN ZDOT TESTREPO FAKEBIN PYTHON
+typeset -g SUBREPO
 typeset -g _out="" _rc=0
 typeset -gi PASSED=0 FAILED=0 SKIPPED=0
 typeset -ga FAILURES=()
@@ -188,7 +189,9 @@ PREFIX=$WORK/prefix
 BIN=$WORK/bin
 BIN_ALT=$WORK/bin-occupied
 BIN_PATHED=$WORK/bin-onpath
+BIN_NOPATH=$WORK/bin-offpath
 SHADOWBIN=$WORK/shadowbin
+SUBREPO=$WORK/subrepo
 ZDOT=$WORK/zdotdir
 TESTREPO=$WORK/repo
 FAKEBIN=$WORK/fakebin
@@ -221,7 +224,9 @@ print -- "  python3:   ${PYTHON:-(absent — pty cases will skip)}"
 group "install into a throwaway prefix"
 # ---------------------------------------------------------------------------
 
-_out=$(GIT_STACK_DIR="$PREFIX" GIT_STACK_BIN="$BIN" ZDOTDIR="$ZDOT" \
+# $BIN is on PATH here so this is the fully-reachable happy path: the installer
+# reports success only when `gt` actually resolves to the link it just made.
+_out=$(PATH="$BIN:$BARE_PATH" GIT_STACK_DIR="$PREFIX" GIT_STACK_BIN="$BIN" ZDOTDIR="$ZDOT" \
   bash "$REPO/install.sh" </dev/null 2>&1) && _rc=0 || _rc=$?
 assert_rc 0 "install.sh runs non-interactively"
 assert_has "Linked $BIN/gt" "install.sh links the executable"
@@ -270,6 +275,19 @@ assert_lacks "$BIN_PATHED is on PATH" "install.sh drops the reassuring PATH line
   || fail "install.sh skipped linking"
 _out=$(<"$ZDOT/.zshrc"); _rc=0
 assert_has "source $PREFIX/git-stack.zsh" "install.sh still wired .zshrc despite the shadow"
+
+# The other way the link ends up unreachable: its dir is not on PATH at all. Same
+# consequence for a scripted caller, so it reports the same way — but with its own
+# message, because the remedy is different.
+_out=$(PATH="$BARE_PATH" GIT_STACK_DIR="$PREFIX" GIT_STACK_BIN="$BIN_NOPATH" \
+  ZDOTDIR="$ZDOT" bash "$REPO/install.sh" </dev/null 2>&1) && _rc=0 || _rc=$?
+assert_rc 1 "install.sh exits non-zero when its bin dir is not on PATH"
+assert_has "$BIN_NOPATH is not on your PATH" "install.sh names the directory to add"
+assert_lacks "comes earlier on your PATH" "install.sh keeps it distinct from the shadowed case"
+[[ -L "$BIN_NOPATH/gt" ]] && pass "install.sh still linked gt when its dir is off PATH" \
+  || fail "install.sh skipped linking"
+_out=$(<"$ZDOT/.zshrc"); _rc=0
+assert_has "source $PREFIX/git-stack.zsh" "install.sh still wired .zshrc when its dir is off PATH"
 
 # ---------------------------------------------------------------------------
 group "entry points: the executable, and the function that must still win"
@@ -469,6 +487,44 @@ _out=$(g diff --cached --name-only); _rc=0
 assert_eq "$_out" "" "exec: refused 'gt c -a' left the index empty (nothing staged)"
 _out=$(g status --porcelain); _rc=0
 assert_has " M shared.txt" "exec: refused 'gt c -a' left the worktree change unstaged"
+
+# Untracked files and deletions ARE staged by `git add -A`, so they must refuse too.
+fixture_new
+print -- BRAND_NEW > "$TESTREPO/untracked.txt"
+run_exec c untracked-by-a -a
+assert_rc 2 "exec: 'gt c -a' refuses for an untracked file"
+fixture_new
+rm "$TESTREPO/shared.txt"
+run_exec c deleted-by-a -a
+assert_rc 2 "exec: 'gt c -a' refuses for a deletion"
+
+# ...but the guard must only count what `git add -A` could actually stage. A
+# submodule with dirty CONTENT and an unchanged gitlink shows up in
+# `git status --porcelain` while staging nothing, so `git commit` would report
+# "nothing to commit" without ever opening an editor — refusing there would break
+# the preserved empty-branch workflow.
+fixture_new
+rm -rf "$SUBREPO"
+git init -q -b main "$SUBREPO"
+git -C "$SUBREPO" config user.email test@example.com
+git -C "$SUBREPO" config user.name "git-stack test"
+git -C "$SUBREPO" config commit.gpgsign false
+print -- SUB > "$SUBREPO/sub.txt"
+git -C "$SUBREPO" add -A
+git -C "$SUBREPO" commit -q -m sub
+if g -c protocol.file.allow=always submodule add -q "$SUBREPO" sub >/dev/null 2>&1; then
+  g commit -q -m "add submodule"
+  print -- DIRTY >> "$TESTREPO/sub/sub.txt"
+  _out=$(g status --porcelain); _rc=0
+  assert_has "M sub" "fixture: submodule content is dirty with its gitlink unchanged"
+  _out=$(g add -A -n); _rc=0
+  assert_eq "$_out" "" "fixture: 'git add -A' would stage nothing for it"
+  run_exec c withsub -a
+  assert_rc 0 "exec: 'gt c -a' does not refuse when nothing is actually stageable"
+  assert_branch withsub "exec: empty-branch workflow survives a dirty submodule"
+else
+  skip "dirty-submodule guard case (this git refused a local-path submodule)"
+fi
 
 # gt m: amend needs no message (--no-edit), -c always does.
 fixture_linear

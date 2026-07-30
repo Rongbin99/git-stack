@@ -139,9 +139,12 @@ zsh -c 'gt ls'            # works
 ```
 
 `install.sh` checks that `gt` really *resolves* to its new link, not just that
-`~/.local/bin` is on `PATH`. If something earlier on `PATH` wins — Graphite's own
-`gt`, say — it names that path, says it will win, tells you how to fix it, and
-exits non-zero, so a scripted install can't mistake a shadowed link for success.
+`~/.local/bin` is on `PATH`. Both ways the link can end up unreachable are
+reported the same: if something earlier on `PATH` wins — Graphite's own `gt`, say
+— it names that path and says it will win; if `~/.local/bin` isn't on `PATH` at
+all, it names the directory and how to add it. Either way it tells you how to fix
+it and exits non-zero, so a scripted install can't mistake an unreachable `gt`
+for success. It still finishes every other install step first.
 
 ### Nothing prompts without a terminal
 
@@ -152,7 +155,7 @@ instead, rather than hanging or guessing:
 |---|---|---|
 | `gt co` (no argument) | fzf / numbered picker | lists branches, exits **2** — pass `gt co <branch>` |
 | `gt up` / `gt top` at a fork | fzf picker | lists candidates, exits **3** — pass `gt co <branch>` |
-| `gt c` with staged changes, no `-m` | opens your editor | exits **2** — pass `-m "msg"` |
+| `gt c` with changes to commit, no `-m` | opens your editor | exits **2** — pass `-m "msg"` |
 | `gt m -c` without `-m` | opens your editor | exits **2** — pass `-m "msg"` |
 
 `gt up`/`gt top` at a fork previously picked the first child **silently and
