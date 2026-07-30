@@ -792,24 +792,110 @@ _gt_bases_already_correct() {
   return 0
 }
 
-# `gh stack link` refuses to shrink a stack, so a merged/closed PR still listed
-# in the remote stack blocks every future link. Explain rather than flail.
-_gt_explain_stack_drift() {
-  local out=$1; shift
+_gt_gh_owner_repo() {
+  gh repo view --json nameWithOwner -q .nameWithOwner 2>/dev/null
+}
+
+# Print "STACKNUM\tSIZE" for the GitHub stack containing PR/branch $1, or empty.
+_gt_pr_stack_number() {
+  local ref=$1 owner_repo owner name prn json
+  owner_repo=$(_gt_gh_owner_repo) || return 1
+  owner=${owner_repo%%/*}
+  name=${owner_repo#*/}
+
+  if [[ "$ref" == <-> ]]; then
+    prn=$ref
+  else
+    prn=$(gh pr view "$ref" --json number -q .number 2>/dev/null) || return 1
+  fi
+  [[ -n "$prn" ]] || return 1
+
+  json=$(gh api graphql -f query='
+    query($owner:String!,$name:String!,$number:Int!){
+      repository(owner:$owner,name:$name){
+        pullRequest(number:$number){
+          stack { number size }
+        }
+      }
+    }' -F owner="$owner" -F name="$name" -F number="$prn" 2>/dev/null) || return 1
+
+  print -r -- "$json" | jq -r '
+    .data.repository.pullRequest.stack
+    | select(. != null)
+    | "\(.number)\t\(.size)"
+  ' 2>/dev/null
+}
+
+# Resolve the GitHub stack number covering this local chain (prefer open PRs).
+_gt_resolve_stack_number() {
+  local link_out=$1; shift
+  local br n info
+  for br in "$@"; do
+    info=$(_gt_pr_stack_number "$br" 2>/dev/null)
+    [[ -n "$info" ]] && { print -- "${info%%$'\t'*}"; return 0; }
+  done
+  for n in ${(f)"$(print -r -- "$link_out" | grep -o 'would remove #[0-9][0-9]*' | grep -o '[0-9][0-9]*')"}; do
+    info=$(_gt_pr_stack_number "$n" 2>/dev/null)
+    [[ -n "$info" ]] && { print -- "${info%%$'\t'*}"; return 0; }
+  done
+  return 1
+}
+
+# True if none of the given branches currently belong to a GitHub stack.
+_gt_chain_unstacked() {
+  local br
+  for br in "$@"; do
+    [[ -n "$(_gt_pr_stack_number "$br" 2>/dev/null)" ]] && return 1
+  done
+  return 0
+}
+
+# When link refuses to shrink a stack (merged/closed PR still listed), unstack
+# the remote object and relink the local chain — Graphite's sync+submit equivalent.
+_gt_repair_stack_drift() {
+  local link_out=$1; shift
+  local -a chain=("$@")
   local -a extras
-  local n info
-  extras=(${(f)"$(print -r -- "$out" | grep -o 'would remove #[0-9][0-9]*' | grep -o '[0-9][0-9]*')"})
+  local n info stack_num trunk
+
+  extras=(${(f)"$(print -r -- "$link_out" | grep -o 'would remove #[0-9][0-9]*' | grep -o '[0-9][0-9]*')"})
+  stack_num=$(_gt_resolve_stack_number "$link_out" $chain)
+
   print -- "⚠️  GitHub's stack contains PR(s) that aren't in your local stack:"
   for n in $extras; do
     info=$(gh pr view "$n" --json state,headRefName -q '.state + "  " + .headRefName' 2>/dev/null)
     print -- "     #$n  ${info:-unknown}"
   done
-  if _gt_bases_already_correct "$@"; then
-    print -- "   Your PR bases on GitHub already match your local stack — nothing to change."
+  [[ -n "$stack_num" ]] && print -- "   Remote stack: #$stack_num"
+
+  # If our open PRs are already free of stack membership, just relink them.
+  if _gt_chain_unstacked $chain; then
+    print -- "→ local chain PRs are already unstacked; relinking"
+  elif [[ -n "$stack_num" ]]; then
+    print -- "→ unstacking GitHub stack #$stack_num (keeps PRs; drops stale stack membership)"
+    if ! gh stack unstack "$stack_num"; then
+      if _gt_chain_unstacked $chain; then
+        print -- "   (unstack warned, but chain PRs are free — continuing)"
+      else
+        print -- "⚠️  gh stack unstack $stack_num failed."
+        print -- "   Retry manually:  gh stack unstack $stack_num && gt ss"
+        return 1
+      fi
+    fi
   else
-    print -- "   PR bases still need updating."
+    print -- "   Couldn't resolve the GitHub stack number automatically."
+    print -- "   Find it on any PR's stack UI, then:  gh stack unstack <number> && gt ss"
+    return 1
   fi
-  print -- "   To rebuild the stack without them:  gh stack unstack   (then: gt ss)"
+
+  trunk=$(_gt_trunk)
+  print -- "→ relinking stack (bottom → top): ${(j: :)chain}"
+  if gh stack link --base "$trunk" -- "${chain[@]}"; then
+    print -- "✅ Stack rebuilt on GitHub without the stale PR(s)."
+    return 0
+  fi
+  print -- "⚠️  Relink failed after repair. Bases may still be correct; check with: gh pr view"
+  return 1
 }
 
 _gt_submit_fallback_prs() {
@@ -918,7 +1004,10 @@ _gt_submit() {
       return 0
     fi
     if print -r -- "$link_out" | grep -q 'would remove #'; then
-      _gt_explain_stack_drift "$link_out" $chain
+      if _gt_repair_stack_drift "$link_out" $chain; then
+        (( ai )) && _gt_ai_fill_prs $chain
+        return 0
+      fi
       (( ai )) && _gt_ai_fill_prs $chain
       return 1
     fi
