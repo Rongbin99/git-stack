@@ -124,3 +124,29 @@ Defaults to `origin/HEAD` or `main`. Override:
 ```bash
 export GT_TRUNK=master
 ```
+
+## Contributing
+
+`main` is protected:
+
+- No direct pushes
+- No force-pushes
+- Changes land via pull request (approvals optional)
+
+```bash
+gh repo clone bryanwonggy/git-stack
+cd git-stack
+git checkout -b your-change
+# edit git-stack.zsh / install.sh / …
+# (use ./install.sh from a clone)   # if you changed installable files
+git add -A && git commit -m "describe the change"
+git push -u origin HEAD
+gh pr create --fill
+```
+
+After merge, reinstall locally (or run gt update) so colleagues pick up the change:
+
+```bash
+./install.sh
+source ~/.zshrc
+```
