@@ -1,0 +1,185 @@
+#!/usr/bin/env bash
+# Install git-stack (Graphite-lite + GitHub Stack UI).
+#
+# From a clone:
+#   ./install.sh
+#
+# One-liner (after the repo is public/shared):
+#   curl -fsSL https://raw.githubusercontent.com/bryanwonggy/git-stack/main/install.sh | bash
+set -euo pipefail
+
+REPO_SLUG="${GIT_STACK_REPO:-bryanwonggy/git-stack}"
+REPO_URL="${GIT_STACK_URL:-https://github.com/${REPO_SLUG}.git}"
+RAW_BASE="${GIT_STACK_RAW:-https://raw.githubusercontent.com/${REPO_SLUG}/main}"
+INSTALL_DIR="${GIT_STACK_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/git-stack}"
+ZSHRC="${ZDOTDIR:-$HOME}/.zshrc"
+MARKER_BEGIN="# >>> git-stack >>>"
+MARKER_END="# <<< git-stack <<<"
+
+bold() { printf '\033[1m%s\033[0m\n' "$*"; }
+ok()   { printf '  ✓ %s\n' "$*"; }
+warn() { printf '  ⚠ %s\n' "$*"; }
+info() { printf '  → %s\n' "$*"; }
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd || true)"
+
+need_cmd() {
+  local cmd=$1 tip=$2
+  if command -v "$cmd" >/dev/null 2>&1; then
+    ok "$cmd found ($(command -v "$cmd"))"
+    return 0
+  fi
+  warn "$cmd missing — $tip"
+  return 1
+}
+
+install_files() {
+  mkdir -p "$INSTALL_DIR"
+  if [[ -n "${SCRIPT_DIR:-}" && -f "$SCRIPT_DIR/git-stack.zsh" ]]; then
+    info "Installing from local checkout ($SCRIPT_DIR)"
+    cp "$SCRIPT_DIR/git-stack.zsh" "$INSTALL_DIR/git-stack.zsh"
+    [[ -f "$SCRIPT_DIR/uninstall.sh" ]] && cp "$SCRIPT_DIR/uninstall.sh" "$INSTALL_DIR/uninstall.sh"
+    [[ -f "$SCRIPT_DIR/README.md" ]] && cp "$SCRIPT_DIR/README.md" "$INSTALL_DIR/README.md"
+  else
+    info "Downloading from $RAW_BASE"
+    curl -fsSL "$RAW_BASE/git-stack.zsh" -o "$INSTALL_DIR/git-stack.zsh"
+    curl -fsSL "$RAW_BASE/uninstall.sh" -o "$INSTALL_DIR/uninstall.sh" 2>/dev/null || true
+    curl -fsSL "$RAW_BASE/README.md" -o "$INSTALL_DIR/README.md" 2>/dev/null || true
+  fi
+  chmod +x "$INSTALL_DIR/git-stack.zsh" 2>/dev/null || true
+  [[ -f "$INSTALL_DIR/uninstall.sh" ]] && chmod +x "$INSTALL_DIR/uninstall.sh"
+  ok "Installed to $INSTALL_DIR"
+}
+
+wire_zshrc() {
+  local block
+  block=$(cat <<EOF
+$MARKER_BEGIN
+# git-stack — Graphite-lite + GitHub Stack UI
+#   gt c / m / ss / sync / ls / track / co / up / down
+source $INSTALL_DIR/git-stack.zsh
+$MARKER_END
+EOF
+)
+
+  touch "$ZSHRC"
+  if grep -Fq "$MARKER_BEGIN" "$ZSHRC" 2>/dev/null; then
+    # Refresh existing block in place
+    local tmp
+    tmp=$(mktemp)
+    awk -v begin="$MARKER_BEGIN" -v end="$MARKER_END" -v repl="$block" '
+      $0 == begin { print repl; skip=1; next }
+      $0 == end { skip=0; next }
+      !skip { print }
+    ' "$ZSHRC" > "$tmp"
+    mv "$tmp" "$ZSHRC"
+    ok "Updated existing git-stack block in $ZSHRC"
+  elif grep -Eq 'source .*/git-stack\.zsh' "$ZSHRC" 2>/dev/null; then
+    ok "Existing source of git-stack.zsh found in $ZSHRC (left as-is)"
+  else
+    printf '\n%s\n' "$block" >> "$ZSHRC"
+    ok "Appended git-stack block to $ZSHRC"
+  fi
+}
+
+check_deps() {
+  bold "Checking dependencies"
+  local missing=0
+  need_cmd zsh  "required (brew install zsh)" || missing=1
+  need_cmd git  "required (xcode-select --install / brew install git)" || missing=1
+  need_cmd gh   "required for submit/sync (brew install gh)" || missing=1
+  need_cmd jq   "required for gt ss --ai (brew install jq)" || true
+  need_cmd fzf  "optional, for gt co picker (brew install fzf)" || true
+  need_cmd claude "required for gt ss --ai — install Claude Code: https://claude.ai/code" || true
+
+  if command -v gh >/dev/null 2>&1; then
+    if gh stack link --help >/dev/null 2>&1; then
+      ok "gh stack extension present"
+    else
+      warn "gh stack not installed — plain PRs will work; for GitHub Stack UI:"
+      info "gh extension install github/gh-stack"
+      if [[ -t 0 ]]; then
+        read -r -p "  Install gh-stack now? [Y/n] " ans
+        ans=${ans:-Y}
+        if [[ "$ans" =~ ^[Yy]$ ]]; then
+          gh extension install github/gh-stack || warn "gh-stack install failed (may need org preview access)"
+        fi
+      fi
+    fi
+  fi
+
+  # Graphite collision
+  if command -v gt >/dev/null 2>&1 && [[ "$(type -t gt 2>/dev/null || true)" != "function" ]]; then
+    local gt_path
+    gt_path=$(command -v gt)
+    if [[ "$gt_path" != *git-stack* ]]; then
+      warn "A 'gt' binary already exists at $gt_path"
+      info "Uninstall Graphite first if you want this tool: brew uninstall graphite"
+    fi
+  fi
+
+  return 0
+}
+
+ensure_claude_login() {
+  bold "Claude login (needed for gt ss --ai)"
+  if ! command -v claude >/dev/null 2>&1; then
+    warn "Claude CLI not found."
+    info "Install Claude Code, then run: claude auth login"
+    info "Download: https://claude.ai/code"
+    return 0
+  fi
+
+  local status logged_in email
+  status=$(claude auth status 2>/dev/null || true)
+  logged_in=$(printf '%s' "$status" | jq -r '.loggedIn // false' 2>/dev/null || echo false)
+  email=$(printf '%s' "$status" | jq -r '.email // empty' 2>/dev/null || true)
+
+  if [[ "$logged_in" == "true" ]]; then
+    ok "Claude logged in${email:+ as $email}"
+    return 0
+  fi
+
+  warn "Claude is not logged in."
+  info "gt ss --ai needs Claude to generate PR titles/descriptions."
+  if [[ ! -t 0 ]]; then
+    warn "Non-interactive install — after this finishes, run: claude auth login"
+    return 0
+  fi
+
+  read -r -p "  Log in to Claude now? [Y/n] " ans
+  ans=${ans:-Y}
+  if [[ "$ans" =~ ^[Yy]$ ]]; then
+    claude auth login || {
+      warn "Login did not complete. Run later: claude auth login"
+      return 0
+    }
+    status=$(claude auth status 2>/dev/null || true)
+    email=$(printf '%s' "$status" | jq -r '.email // empty' 2>/dev/null || true)
+    if printf '%s' "$status" | jq -e '.loggedIn == true' >/dev/null 2>&1; then
+      ok "Claude logged in${email:+ as $email}"
+    else
+      warn "Still not logged in. Run: claude auth login"
+    fi
+  else
+    warn "Skipped. Before using --ai, run: claude auth login"
+  fi
+}
+
+main() {
+  bold "Installing git-stack"
+  install_files
+  wire_zshrc
+  echo
+  check_deps
+  echo
+  ensure_claude_login
+  echo
+  bold "Done"
+  info "Reload your shell:  source $ZSHRC"
+  info "Then try:           gt help"
+  info "Submit with AI:     gt ss --ai"
+  info "Uninstall:          $INSTALL_DIR/uninstall.sh"
+}
+
+main "$@"
