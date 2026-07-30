@@ -18,6 +18,24 @@
 # Or after install: source ~/.local/share/git-stack/git-stack.zsh
 # Trunk defaults to origin/HEAD or `main` (override: export GT_TRUNK=master).
 #
+# This file is BOTH a sourceable library and an executable. `~/.zshrc` sources it
+# so `gt` is a shell function (needed: `gt co` etc. change the shell's cwd/branch
+# for the human at the keyboard). `install.sh` also symlinks it onto PATH as `gt`,
+# so non-interactive callers — scripts, CI, coding agents — get a real executable.
+# Both routes run the same `gt()` dispatcher below; see the bottom of the file for
+# the run-vs-source guard. A sourced function always beats a PATH lookup, so the
+# interactive experience is unchanged.
+#
+# Non-interactive safety: anything that would prompt a human (fzf/numbered
+# pickers, `git commit`'s editor) refuses rather than guessing when stdin is not a
+# TTY. Exit codes are a stable contract for scripted callers:
+#   0  success
+#   1  error — usage, refusal, or a failed git/gh command
+#   2  needs explicit input — no TTY, so we cannot prompt (pass a branch or -m)
+#   3  ambiguous — several upstack children; pass an explicit branch
+#   4  conflict — restack stopped mid-rebase; resolve, then `gt continue`
+#   5  incomplete — restack ran but skipped branches with broken metadata
+#
 # Commands:
 #   gt c [name] [-a] -m "msg"     create a branch stacked on current + commit
 #   gt c -am "msg"                same (git-style combined -a -m)
@@ -37,6 +55,22 @@
 # ---------------------------------------------------------------------------
 # helpers
 # ---------------------------------------------------------------------------
+
+# Exit codes, named. See the table in the header comment. Plain assignment (not
+# `readonly`) so re-sourcing the file in a live shell stays a no-op.
+typeset -g GT_EX_OK=0
+typeset -g GT_EX_ERR=1
+typeset -g GT_EX_NEEDS_INPUT=2
+typeset -g GT_EX_AMBIGUOUS=3
+typeset -g GT_EX_CONFLICT=4
+typeset -g GT_EX_INCOMPLETE=5
+
+# Errors go to stderr: several helpers below are read via $(...), where anything
+# on stdout would be parsed as a branch name.
+_gt_err() { print -u2 -- "$@"; }
+
+# Can we prompt a human? stdin is what fzf, `read`, and git's editor all need.
+_gt_have_tty() { [[ -t 0 ]] }
 
 _gt_trunk() {
   if [[ -n "$GT_TRUNK" ]]; then print -- "$GT_TRUNK"; return; fi
@@ -59,6 +93,11 @@ _gt_children() {
 _gt_in_list() { local x=$1; shift; local i; for i in "$@"; do [[ "$i" == "$x" ]] && return 0; done; return 1; }
 
 # BFS over descendants of $1 (parents before children -> valid restack order)
+#
+# `print -l` emits a bare newline for an empty array, and _gt_restack_from
+# redirects this straight into the queue file — a lone newline made an empty
+# queue look non-empty (`test -s`), so the engine then "restacked" a branch
+# named "". Print nothing when there is nothing.
 _gt_descendants() {
   local root=$1 queue node child out=()
   queue=(${(f)"$(_gt_children "$root")"})
@@ -67,7 +106,8 @@ _gt_descendants() {
     out+=("$node")
     for child in ${(f)"$(_gt_children "$node")"}; do queue+=("$child"); done
   done
-  print -l -- $out
+  (( ${#out} )) && print -l -- $out
+  return 0
 }
 
 # Downstack to trunk (exclusive), bottom → … → current.
@@ -79,7 +119,8 @@ _gt_downstack_chain() {
     chain=("$b" $chain)
     b=$(git config --get branch.$b.gtparent 2>/dev/null)
   done
-  print -l -- $chain
+  (( ${#chain} )) && print -l -- $chain
+  return 0
 }
 
 # Whole stack: downstack through current, then all descendants.
@@ -87,7 +128,8 @@ _gt_chain() {
   local cur=$(_gt_cur) chain=() d
   chain=(${(f)"$(_gt_downstack_chain)"})
   for d in ${(f)"$(_gt_descendants "$cur")"}; do chain+=("$d"); done
-  print -l -- $chain
+  (( ${#chain} )) && print -l -- $chain
+  return 0
 }
 
 # ---------------------------------------------------------------------------
@@ -124,21 +166,28 @@ _gt_restack_stash_restore() {
 }
 
 _gt_process_queue() {
-  local gd statef D P oldbase newtip orig
+  local gd statef D P oldbase newtip orig skipped=0
   gd=$(git rev-parse --git-dir)
   statef="$gd/gt-restack-queue"
   _gt_restack_stash_save "$gd" || return 1
   while [[ -s "$statef" ]]; do
     D=$(head -n1 "$statef")
+    # Defensive: never treat a blank queue line as a branch named "".
+    if [[ -z "$D" ]]; then
+      tail -n +2 "$statef" > "$statef.tmp" && mv "$statef.tmp" "$statef"
+      continue
+    fi
     P=$(git config --get branch.$D.gtparent 2>/dev/null)
     oldbase=$(git config --get branch.$D.gtbase 2>/dev/null)
     if [[ -z "$P" ]]; then
       print -- "⚠️  '$D' has no parent — skipping. Fix with: gt track"
+      skipped=1
       tail -n +2 "$statef" > "$statef.tmp" && mv "$statef.tmp" "$statef"
       continue
     fi
     newtip=$(git rev-parse "$P" 2>/dev/null) || {
       print -- "⚠️  parent '$P' of '$D' is missing — skipping."
+      skipped=1
       tail -n +2 "$statef" > "$statef.tmp" && mv "$statef.tmp" "$statef"
       continue
     }
@@ -146,6 +195,7 @@ _gt_process_queue() {
       oldbase=$(git merge-base "$P" "$D" 2>/dev/null)
       if [[ -z "$oldbase" ]]; then
         print -- "⚠️  '$D' has no gtbase and no merge-base with '$P' — skipping."
+        skipped=1
         tail -n +2 "$statef" > "$statef.tmp" && mv "$statef.tmp" "$statef"
         continue
       fi
@@ -155,7 +205,7 @@ _gt_process_queue() {
       if ! git rebase --onto "$P" "$oldbase" "$D"; then
         print -- "⚠️  Conflict restacking '$D'. Fix it, 'git add' the files, then run: gt continue"
         print -- "   (your uncommitted changes stay stashed until restack finishes)"
-        return 1
+        return $GT_EX_CONFLICT
       fi
     else
       print -- "  $D already based on $P"
@@ -167,7 +217,14 @@ _gt_process_queue() {
   rm -f "$statef" "$gd/gt-restack-orig"
   [[ -n "$orig" ]] && git checkout -q "$orig"
   _gt_restack_stash_restore "$gd"
+  # A skipped branch means the stack is NOT fully restacked; saying "✅" and
+  # exiting 0 would hide that from any caller that branches on exit status.
+  if (( skipped )); then
+    print -- "⚠️  Stack partially restacked — some branches were skipped (see above)."
+    return $GT_EX_INCOMPLETE
+  fi
   print -- "✅ Stack restacked."
+  return $GT_EX_OK
 }
 
 _gt_restack_from() {
@@ -200,9 +257,9 @@ _gt_restack() {
       -o|--only) mode=only ;;
       -h|--help)
         print -- "Usage: gt restack [-u|--upstack|-d|--downstack|-o|--only]"
-        return 0
+        return $GT_EX_OK
         ;;
-      *) print -- "unknown restack flag: $arg"; return 1 ;;
+      *) _gt_err "unknown restack flag: $arg"; return $GT_EX_ERR ;;
     esac
     shift
   done
@@ -255,7 +312,7 @@ _gt_continue() {
   if [[ -d "$gd/rebase-merge" || -d "$gd/rebase-apply" ]]; then
     GIT_EDITOR=true git rebase --continue || {
       print -- "Still conflicts — resolve, git add, then: gt continue"
-      return 1
+      return $GT_EX_CONFLICT
     }
   fi
   statef="$gd/gt-restack-queue"
@@ -266,7 +323,8 @@ _gt_continue() {
     tail -n +2 "$statef" > "$statef.tmp" && mv "$statef.tmp" "$statef"
     _gt_process_queue
   else
-    print -- "Nothing to continue."
+    _gt_err "Nothing to continue."
+    return $GT_EX_ERR
   fi
 }
 
@@ -292,7 +350,7 @@ _gt_parse_flags() {
       -a|--all) _gt_all=1; shift ;;
       -c|--create) _gt_newc=1; shift ;;
       -m|--message)
-        (( $# >= 2 )) || { print -- "$a requires a message"; return 1; }
+        (( $# >= 2 )) || { _gt_err "$a requires a message"; return $GT_EX_ERR; }
         _gt_msg=$2; _gt_msg_set=1; shift 2 ;;
       -m*)
         _gt_msg=${a#-m}; _gt_msg_set=1; shift ;;
@@ -300,28 +358,28 @@ _gt_parse_flags() {
         _gt_msg=${a#--message=}; _gt_msg_set=1; shift ;;
       -am|--all-message)
         _gt_all=1
-        (( $# >= 2 )) || { print -- "-am requires a message"; return 1; }
+        (( $# >= 2 )) || { _gt_err "-am requires a message"; return $GT_EX_ERR; }
         _gt_msg=$2; _gt_msg_set=1; shift 2 ;;
       -am*)
         _gt_all=1; _gt_msg=${a#-am}; _gt_msg_set=1; shift ;;
       -ma|--message-all)
         _gt_all=1
-        (( $# >= 2 )) || { print -- "-ma requires a message"; return 1; }
+        (( $# >= 2 )) || { _gt_err "-ma requires a message"; return $GT_EX_ERR; }
         _gt_msg=$2; _gt_msg_set=1; shift 2 ;;
       -ma*)
         _gt_all=1; _gt_msg=${a#-ma}; _gt_msg_set=1; shift ;;
       -acm|-amc|-cam|-cma|-mac|-mca)
         _gt_all=1; _gt_newc=1
-        (( $# >= 2 )) || { print -- "$a requires a message"; return 1; }
+        (( $# >= 2 )) || { _gt_err "$a requires a message"; return $GT_EX_ERR; }
         _gt_msg=$2; _gt_msg_set=1; shift 2 ;;
       --) shift; _gt_pos+=("$@"); break ;;
       -*)
-        print -- "unknown flag: $a"; return 1 ;;
+        _gt_err "unknown flag: $a"; return $GT_EX_ERR ;;
       *)
         _gt_pos+=("$a"); shift ;;
     esac
   done
-  return 0
+  return $GT_EX_OK
 }
 
 _gt_create() {
@@ -336,7 +394,19 @@ _gt_create() {
     name=$(_gt_slug "$_gt_msg")
     auto_name=1
   fi
-  [[ -n "$name" ]] || { print -- "Need a branch name or -m message."; return 1; }
+  [[ -n "$name" ]] || { _gt_err "Need a branch name or -m message."; return $GT_EX_ERR; }
+
+  # With staged content but no -m, `git commit` below opens an editor. With no
+  # TTY that dies with an opaque "empty commit message" — and we used to carry
+  # on, leaving the changes uncommitted on a fresh branch and still exiting 0.
+  # Bail out before creating the branch. `gt c <name>` with nothing staged is
+  # still allowed: it deliberately makes an empty branch to commit into later.
+  if (( ! _gt_msg_set )) && ! _gt_have_tty && ! git diff --cached --quiet 2>/dev/null; then
+    _gt_err "gt c: refusing to commit staged changes without a message."
+    _gt_err "  No TTY here, so git cannot open an editor."
+    _gt_err "  Run: gt c $name -m \"your message\""
+    return $GT_EX_NEEDS_INPUT
+  fi
 
   if (( auto_name )); then
     name="$(date +%m-%d)-$name"
@@ -345,7 +415,7 @@ _gt_create() {
     name="$(date +%m-%d)-$name"
   fi
 
-  git checkout -b "$name" || return 1
+  git checkout -b "$name" || return $GT_EX_ERR
   if (( _gt_msg_set )); then
     if ! git commit -m "$_gt_msg"; then
       print -- "(no commit — branch '$name' created empty; add changes and 'gt m' later)"
@@ -355,33 +425,43 @@ _gt_create() {
       print -- "(no commit — branch '$name' created; add changes and 'gt m' later)"
     fi
   fi
-  git config branch.$name.gtparent "$parent"
-  git config branch.$name.gtbase "$(git rev-parse "$parent")"
+  git config branch.$name.gtparent "$parent" || return $GT_EX_ERR
+  git config branch.$name.gtbase "$(git rev-parse "$parent")" || return $GT_EX_ERR
   print -- "◉ created '$name' on top of '$parent'"
+  return $GT_EX_OK
 }
 
 _gt_modify() {
   _gt_parse_flags "$@" || return 1
-  (( ${#_gt_pos} == 0 )) || { print -- "gt modify does not take a branch name"; return 1; }
+  (( ${#_gt_pos} == 0 )) || { _gt_err "gt modify does not take a branch name"; return $GT_EX_ERR; }
 
   (( _gt_all )) && git add -A
 
   local cur; cur=$(_gt_cur)
   if (( _gt_newc )); then
     if (( _gt_msg_set )); then
-      git commit -m "$_gt_msg" || return 1
+      git commit -m "$_gt_msg" || return $GT_EX_ERR
     else
-      git commit || return 1
+      # `gt m -c` always writes a new commit, so it always needs a message; bare
+      # `git commit` would reach for an editor we have no terminal for.
+      if ! _gt_have_tty; then
+        _gt_err "gt m -c: a message is required when there is no TTY."
+        _gt_err "  Run: gt m -c -m \"your message\"   (add -a to stage everything)"
+        return $GT_EX_NEEDS_INPUT
+      fi
+      git commit || return $GT_EX_ERR
     fi
   else
     if git diff --cached --quiet; then
-      print -- "No staged changes (stage files or pass -a)."
-      return 1
+      _gt_err "No staged changes (stage files or pass -a)."
+      return $GT_EX_ERR
     fi
+    # The amend paths below both pass -m or --no-edit, so neither opens an
+    # editor and both are safe without a TTY.
     if (( _gt_msg_set )); then
-      git commit --amend -m "$_gt_msg" || return 1
+      git commit --amend -m "$_gt_msg" || return $GT_EX_ERR
     else
-      git commit --amend --no-edit || return 1
+      git commit --amend --no-edit || return $GT_EX_ERR
     fi
   fi
   _gt_restack_from "$cur"
@@ -763,21 +843,27 @@ EOF
   }
 }
 
+# Returns non-zero if any branch we tried to write copy for did not get it —
+# the user asked for --ai, so a silent no-op should not read as success.
 _gt_ai_fill_prs() {
-  local br
+  local br failed=0
   for br in "$@"; do
     if ! gh pr view "$br" >/dev/null 2>&1; then
       print -- "   no PR for $br — skipping AI copy"
+      failed=1
       continue
     fi
     print -- "→ AI writing PR copy for $br"
-    _gt_ai_pr_copy "$br" || continue
+    _gt_ai_pr_copy "$br" || { failed=1; continue; }
     if gh pr edit "$br" --title "$_gt_ai_title" --body "$_gt_ai_body" >/dev/null; then
       print -- "   ✓ $_gt_ai_title"
     else
       print -- "   failed to update PR for $br"
+      failed=1
     fi
   done
+  (( failed )) && return $GT_EX_ERR
+  return $GT_EX_OK
 }
 
 # 0 only if every branch has a PR whose base already equals its gtparent.
@@ -814,28 +900,32 @@ _gt_explain_stack_drift() {
 
 _gt_submit_fallback_prs() {
   local publish=$1; shift
-  local br base out rc
+  local br base out rc failed=0
   for br in "$@"; do
     base=$(git config --get branch.$br.gtparent)
     if gh pr view "$br" >/dev/null 2>&1; then
       out=$(gh pr edit "$br" --base "$base" 2>&1)
       rc=$?
       if (( rc == 0 )); then
-        (( publish )) && gh pr ready "$br" >/dev/null 2>&1
+        (( publish )) && { gh pr ready "$br" >/dev/null 2>&1 || true; }
         print -- "↻ updated PR for $br (base $base)"
       elif print -r -- "$out" | grep -q 'part of a stack'; then
         print -- "⚠️  $br: PR belongs to a GitHub stack — its base can't be set with 'gh pr edit'."
+        failed=1
       else
         print -- "⚠️  $br: could not set base to '$base' — $(print -r -- "$out" | head -n1)"
+        failed=1
       fi
     else
       if (( publish )); then
-        gh pr create --head "$br" --base "$base" --fill
+        gh pr create --head "$br" --base "$base" --fill || failed=1
       else
-        gh pr create --head "$br" --base "$base" --fill --draft
+        gh pr create --head "$br" --base "$base" --fill --draft || failed=1
       fi
     fi
   done
+  (( failed )) && return $GT_EX_ERR
+  return $GT_EX_OK
 }
 
 _gt_submit() {
@@ -849,26 +939,26 @@ _gt_submit() {
       --ai) ai=1 ;;
       -s|--stack) include_upstack=1 ;;
       --no-stack) include_upstack=0 ;;
-      *) print -- "unknown submit flag: $arg"; return 1 ;;
+      *) _gt_err "unknown submit flag: $arg"; return $GT_EX_ERR ;;
     esac
     shift
   done
 
   if (( ai )); then
     command -v claude >/dev/null 2>&1 || {
-      print -- "gt ss --ai requires the Claude CLI (claude). Install/login, then retry."
-      return 1
+      _gt_err "gt ss --ai requires the Claude CLI (claude). Install/login, then retry."
+      return $GT_EX_ERR
     }
     command -v jq >/dev/null 2>&1 || {
-      print -- "gt ss --ai requires jq."
-      return 1
+      _gt_err "gt ss --ai requires jq."
+      return $GT_EX_ERR
     }
   fi
 
   local trunk cur; trunk=$(_gt_trunk); cur=$(_gt_cur)
   [[ "$cur" != "$trunk" ]] || {
-    print -- "Cannot submit trunk. Check out a tracked branch first."
-    return 1
+    _gt_err "Cannot submit trunk. Check out a tracked branch first."
+    return $GT_EX_ERR
   }
   local -a chain
   if (( include_upstack )); then
@@ -877,8 +967,8 @@ _gt_submit() {
     chain=(${(f)"$(_gt_downstack_chain)"})
   fi
   (( ${#chain} )) || {
-    print -- "Current branch isn't tracked. Run 'gt track' first."
-    return 1
+    _gt_err "Current branch isn't tracked. Run 'gt track' first."
+    return $GT_EX_ERR
   }
 
   local br lease
@@ -889,17 +979,19 @@ _gt_submit() {
     # fetch doesn't always write one, and a missing reflog is an automatic reject.
     if lease=$(git rev-parse --verify --quiet "refs/remotes/origin/$br"); then
       git push -u --force-with-lease="$br:$lease" origin "$br" || {
-        print -- "   rejected — remote moved. Run 'gt sync' then retry."
-        return 1
+        _gt_err "   rejected — remote moved. Run 'gt sync' then retry."
+        return $GT_EX_ERR
       }
     else
-      git push -u origin "$br" || return 1
+      git push -u origin "$br" || return $GT_EX_ERR
     fi
   done
 
   if ! command -v gh >/dev/null 2>&1; then
-    print -- "gh CLI not found — branches pushed; open PRs yourself."
-    return 0
+    # Branches are pushed, but the PRs this command exists to open are not, so
+    # this is a missing-dependency failure rather than a success.
+    _gt_err "gh CLI not found — branches pushed; open PRs yourself."
+    return $GT_EX_ERR
   fi
 
   # Prefer GitHub Stacked PRs UI via gh stack link (BYO local tooling)
@@ -914,13 +1006,15 @@ _gt_submit() {
     [[ -n "$link_out" ]] && print -r -- "$link_out"
     if (( link_rc == 0 )); then
       print -- "✅ Stack linked on GitHub. Open any PR to see the stack map."
-      (( ai )) && _gt_ai_fill_prs $chain
-      return 0
+      if (( ai )); then
+        _gt_ai_fill_prs $chain || return $GT_EX_ERR
+      fi
+      return $GT_EX_OK
     fi
     if print -r -- "$link_out" | grep -q 'would remove #'; then
       _gt_explain_stack_drift "$link_out" $chain
       (( ai )) && _gt_ai_fill_prs $chain
-      return 1
+      return $GT_EX_ERR
     fi
     print -- "⚠️  gh stack link failed — falling back to plain PRs."
   elif (( ${#chain} < 2 )); then
@@ -929,8 +1023,13 @@ _gt_submit() {
     print -- "(gh stack not installed — using plain PRs; install: gh extension install github/gh-stack)"
   fi
 
-  _gt_submit_fallback_prs $publish $chain
-  (( ai )) && _gt_ai_fill_prs $chain
+  # `(( ai )) && …` as the last statement made this return 1 whenever --ai was
+  # absent, i.e. a plain successful `gt ss` reported failure.
+  _gt_submit_fallback_prs $publish $chain || return $GT_EX_ERR
+  if (( ai )); then
+    _gt_ai_fill_prs $chain || return $GT_EX_ERR
+  fi
+  return $GT_EX_OK
 }
 
 # ---------------------------------------------------------------------------
@@ -946,9 +1045,10 @@ _gt_pr_state() {
 }
 
 _gt_sync() {
-  local trunk cur; trunk=$(_gt_trunk); cur=$(_gt_cur)
-  git fetch --prune origin || return 1
-  git checkout "$trunk" && git merge --ff-only "origin/$trunk"
+  local trunk cur rc=0; trunk=$(_gt_trunk); cur=$(_gt_cur)
+  git fetch --prune origin || return $GT_EX_ERR
+  git checkout "$trunk" || return $GT_EX_ERR
+  git merge --ff-only "origin/$trunk" || return $GT_EX_ERR
 
   local finished=() b st
   local -A why
@@ -982,8 +1082,15 @@ _gt_sync() {
     git config --remove-section branch.$b 2>/dev/null
   done
 
-  _gt_restack_from "$trunk"
-  git checkout -q "$cur" 2>/dev/null || git checkout -q "$trunk"
+  # Propagate the restack result. This used to be discarded, so a sync that
+  # stopped on a conflict still reported success to whoever called it.
+  _gt_restack_from "$trunk" || rc=$?
+  if (( rc )); then
+    # Mid-rebase: leave the working tree where the conflict is, don't checkout.
+    return $rc
+  fi
+  git checkout -q "$cur" 2>/dev/null || git checkout -q "$trunk" || return $GT_EX_ERR
+  return $GT_EX_OK
 }
 
 # ---------------------------------------------------------------------------
@@ -1072,53 +1179,63 @@ _gt_track() {
     parent=${1:-$trunk}
   fi
 
-  [[ -n "$branch" ]] || { print -- "Detached HEAD — checkout a branch first."; return 1; }
+  [[ -n "$branch" ]] || { _gt_err "Detached HEAD — checkout a branch first."; return $GT_EX_ERR; }
 
   if [[ "$branch" == "$trunk" ]]; then
-    print -- "Refusing to track trunk ('$trunk')."
-    print -- "  Checkout the feature branch first:  gt co <branch> && gt track"
-    print -- "  Or be explicit:                     gt track <branch> [parent]"
-    return 1
+    _gt_err "Refusing to track trunk ('$trunk')."
+    _gt_err "  Checkout the feature branch first:  gt co <branch> && gt track"
+    _gt_err "  Or be explicit:                     gt track <branch> [parent]"
+    return $GT_EX_ERR
   fi
 
-  _gt_branch_exists "$branch" || { print -- "No such branch: '$branch'"; return 1; }
-  _gt_branch_exists "$parent" || { print -- "No such parent branch: '$parent'"; return 1; }
+  _gt_branch_exists "$branch" || { _gt_err "No such branch: '$branch'"; return $GT_EX_ERR; }
+  _gt_branch_exists "$parent" || { _gt_err "No such parent branch: '$parent'"; return $GT_EX_ERR; }
 
   if [[ "$branch" == "$parent" ]]; then
-    print -- "A branch can't be its own parent."
-    return 1
+    _gt_err "A branch can't be its own parent."
+    return $GT_EX_ERR
   fi
 
   # Prevent cycles: parent must not be a descendant of branch
   local p=$parent
   while [[ -n "$p" && "$p" != "$trunk" ]]; do
     if [[ "$p" == "$branch" ]]; then
-      print -- "Refusing to create a cycle ('$parent' is already above '$branch')."
-      return 1
+      _gt_err "Refusing to create a cycle ('$parent' is already above '$branch')."
+      return $GT_EX_ERR
     fi
     p=$(git config --get branch.$p.gtparent 2>/dev/null)
   done
 
   base=$(git merge-base "$parent" "$branch" 2>/dev/null)
-  [[ -n "$base" ]] || { print -- "No common ancestor between '$branch' and '$parent'."; return 1; }
+  [[ -n "$base" ]] || { _gt_err "No common ancestor between '$branch' and '$parent'."; return $GT_EX_ERR; }
 
-  git config branch.$branch.gtparent "$parent"
-  git config branch.$branch.gtbase "$base"
+  git config branch.$branch.gtparent "$parent" || return $GT_EX_ERR
+  git config branch.$branch.gtbase "$base" || return $GT_EX_ERR
   print -- "tracked '$branch' with parent '$parent'"
+  return $GT_EX_OK
 }
 
 _gt_untrack() {
   local branch=${1:-$(_gt_cur)}
-  [[ -n "$branch" ]] || { print -- "Detached HEAD."; return 1; }
+  [[ -n "$branch" ]] || { _gt_err "Detached HEAD."; return $GT_EX_ERR; }
   git config --unset branch.$branch.gtparent 2>/dev/null
   git config --unset branch.$branch.gtbase 2>/dev/null
   print -- "untracked '$branch'"
+  return $GT_EX_OK
 }
 
+# Pick the single branch above $1. Prints the chosen branch on stdout — callers
+# read it with $(...), so every diagnostic here MUST go to stderr.
+#
+# Return codes are load-bearing:
+#   0                 chose a branch (printed)
+#   GT_EX_ERR         stop ascending, not an error: no children, or the human
+#                     dismissed the picker. Callers report "top of the stack".
+#   GT_EX_AMBIGUOUS   several children and no way to ask. Callers must abort.
 _gt_choose_child() {
-  local parent=$1 kids target
+  local parent=$1 kids target k
   kids=(${(f)"$(_gt_children "$parent")"})
-  (( ${#kids} )) || return 1
+  (( ${#kids} )) || return $GT_EX_ERR
   if (( ${#kids} == 1 )); then
     print -- "$kids[1]"
     return 0
@@ -1127,21 +1244,31 @@ _gt_choose_child() {
     target=$(print -l -- $kids | fzf \
       --layout=reverse --height=~40% --no-info --no-scrollbar --cycle \
       --pointer='❯' --prompt='? Select an upstack branch › ')
-    [[ -n "$target" ]] || return 1
+    [[ -n "$target" ]] || return $GT_EX_ERR
     print -- "$target"
     return 0
   fi
-  print -- "$kids[1]"
+  # No picker available. Silently taking $kids[1] here used to land the caller on
+  # an arbitrary branch and still exit 0 — the wrong branch, reported as success.
+  _gt_err "gt: '$parent' has ${#kids} branches above it — refusing to guess."
+  _gt_err "  Candidates:"
+  for k in $kids; do _gt_err "    $k"; done
+  _gt_err "  Pick one explicitly: gt co <branch>"
+  return $GT_EX_AMBIGUOUS
 }
 
 _gt_up() {
-  local count=${1:-1} cur target i
-  [[ "$count" == <-> && "$count" -gt 0 ]] || { print -- "Usage: gt up [steps]"; return 1; }
+  local count=${1:-1} cur target i rc
+  [[ "$count" == <-> && "$count" -gt 0 ]] || { _gt_err "Usage: gt up [steps]"; return $GT_EX_ERR; }
   cur=$(_gt_cur)
   for (( i=1; i<=count; i++ )); do
-    target=$(_gt_choose_child "$cur") || {
+    target=$(_gt_choose_child "$cur"); rc=$?
+    # Ambiguity is a hard stop: _gt_choose_child already listed the candidates,
+    # and moving anywhere would be a guess.
+    (( rc == GT_EX_AMBIGUOUS )) && return $GT_EX_AMBIGUOUS
+    (( rc == 0 )) || {
       print -- "Already at the top of the stack."
-      return 1
+      return $GT_EX_ERR
     }
     cur=$target
   done
@@ -1150,13 +1277,13 @@ _gt_up() {
 
 _gt_down() {
   local count=${1:-1} cur parent i
-  [[ "$count" == <-> && "$count" -gt 0 ]] || { print -- "Usage: gt down [steps]"; return 1; }
+  [[ "$count" == <-> && "$count" -gt 0 ]] || { _gt_err "Usage: gt down [steps]"; return $GT_EX_ERR; }
   cur=$(_gt_cur)
   for (( i=1; i<=count; i++ )); do
     parent=$(git config --get branch.$cur.gtparent 2>/dev/null)
     [[ -n "$parent" ]] || {
       print -- "Already at the bottom of the stack."
-      return 1
+      return $GT_EX_ERR
     }
     cur=$parent
   done
@@ -1164,17 +1291,24 @@ _gt_down() {
 }
 
 _gt_top() {
-  local cur target
+  local cur target rc
   cur=$(_gt_cur)
-  while target=$(_gt_choose_child "$cur"); do cur=$target; done
-  [[ "$cur" != "$(_gt_cur)" ]] || { print -- "Already at the top of the stack."; return 1; }
+  while true; do
+    target=$(_gt_choose_child "$cur"); rc=$?
+    (( rc == GT_EX_AMBIGUOUS )) && return $GT_EX_AMBIGUOUS
+    (( rc == 0 )) || break
+    cur=$target
+  done
+  [[ "$cur" != "$(_gt_cur)" ]] || { print -- "Already at the top of the stack."; return $GT_EX_ERR; }
   git checkout "$cur"
 }
 
 _gt_bottom() {
-  local trunk=$(_gt_trunk) cur=$(_gt_cur) parent
+  local trunk=$(_gt_trunk) cur=$(_gt_cur) parent rc
   if [[ "$cur" == "$trunk" ]]; then
-    cur=$(_gt_choose_child "$trunk") || { print -- "No stack above trunk."; return 1; }
+    cur=$(_gt_choose_child "$trunk"); rc=$?
+    (( rc == GT_EX_AMBIGUOUS )) && return $GT_EX_AMBIGUOUS
+    (( rc == 0 )) || { print -- "No stack above trunk."; return $GT_EX_ERR; }
   else
     while true; do
       parent=$(git config --get branch.$cur.gtparent 2>/dev/null)
@@ -1182,7 +1316,7 @@ _gt_bottom() {
       cur=$parent
     done
   fi
-  [[ "$cur" != "$(_gt_cur)" ]] || { print -- "Already at the bottom of the stack."; return 1; }
+  [[ "$cur" != "$(_gt_cur)" ]] || { print -- "Already at the bottom of the stack."; return $GT_EX_ERR; }
   git checkout "$cur"
 }
 
@@ -1269,16 +1403,27 @@ _gt_checkout() {
   local -a tracked
   tracked=(${(f)"$(_gt_stack_order)"})
   (( ${#tracked} )) || {
-    print -- "No tracked stack branches. Use: gt co <branch>  or  gt track"
-    return 1
+    _gt_err "No tracked stack branches. Use: gt co <branch>  or  gt track"
+    return $GT_EX_ERR
   }
+
+  # Both pickers below need a human. Without one, the numbered picker's `read`
+  # blocks on a pipe that never closes, or treats EOF as "Cancelled".
+  if ! _gt_have_tty; then
+    local b
+    _gt_err "gt co: a branch argument is required when there is no TTY."
+    _gt_err "  Tracked stack branches:"
+    for b in $tracked; do _gt_err "    $b"; done
+    _gt_err "  Run: gt co <branch>"
+    return $GT_EX_NEEDS_INPUT
+  fi
 
   if command -v fzf >/dev/null 2>&1 && [[ -t 0 ]]; then
     target=$(_gt_checkout_rows | fzf \
       --layout=reverse --height=~50% --no-info --no-scrollbar --cycle \
       --ansi --delimiter=$'\t' --with-nth=2.. \
       --pointer='❯' --prompt='? Checkout a branch (autocomplete or arrow keys) › ')
-    [[ -n "$target" ]] || return 1
+    [[ -n "$target" ]] || return $GT_EX_ERR
     target=${target%%$'\t'*}
     git checkout "$target"
     return $?
@@ -1295,7 +1440,7 @@ _gt_checkout() {
   read -r choice
   [[ "$choice" == <-> && choice -ge 1 && choice -le ${#tracked} ]] || {
     print -- "Cancelled."
-    return 1
+    return $GT_EX_ERR
   }
   git checkout "$tracked[$choice]"
 }
@@ -1355,8 +1500,30 @@ gt — Graphite-lite + GitHub Stack UI (trunk=$(_gt_trunk))
   gt continue                 resume after restack conflict
 
   Unknown commands fall through to git (e.g. gt status → git status).
+
+  Exit codes: 0 ok · 1 error · 2 needs input (no TTY) · 3 ambiguous upstack
+              4 restack conflict · 5 restack incomplete
 EOF
       ;;
     *) git "$cmd" "$@" ;;
   esac
 }
+
+# ---------------------------------------------------------------------------
+# entry point
+# ---------------------------------------------------------------------------
+
+# Sourced (from ~/.zshrc) we stop here, having only defined functions — `gt` is
+# then a shell function, which is what lets it change the interactive shell's
+# branch, and which also means it always beats the PATH executable.
+#
+# Executed (install.sh symlinks this file onto PATH as `gt`) we fall through and
+# dispatch, so scripts, CI, and coding agents get a real command. Same code, one
+# dispatcher, nothing to keep in sync.
+#
+# zsh_eval_context is a stack of how we got here: its last element is "toplevel"
+# for a script run directly and "file" for anything `source`d.
+if [[ ${zsh_eval_context[-1]} == toplevel ]]; then
+  gt "$@"
+  exit $?
+fi

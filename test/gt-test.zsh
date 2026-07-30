@@ -1,0 +1,574 @@
+#!/usr/bin/env zsh
+# Test harness for git-stack.
+#
+#   ./test/gt-test.zsh            run everything
+#   ./test/gt-test.zsh -v         also print the output of every case
+#
+# What it proves, and why it is shaped this way:
+#
+#  * git-stack is a zsh library that ~/.zshrc sources AND an executable on PATH.
+#    Those are two different entry points into one dispatcher, so every
+#    behavioural case runs through more than one of:
+#      exec     — the installed executable, invoked directly
+#      zsh -c   — a NON-interactive shell, i.e. what an agent or CI gets
+#      zsh -ic  — an interactive-shaped shell with the library sourced, i.e. what
+#                 the human at the keyboard gets; also proves the function still
+#                 shadows the PATH executable
+#      pty      — a real terminal (see pty_run.py), the only way to exercise the
+#                 fzf/numbered pickers and confirm they were left alone
+#
+#  * Everything happens in one mktemp -d: a throwaway `git init` repo, plus a
+#    throwaway install prefix, bin dir and ZDOTDIR. The harness never touches
+#    ~/.local/share/git-stack, ~/.local/bin or ~/.zshrc, and never runs gt inside
+#    a worktree of a real clone — stack state lives in git config, which git
+#    worktrees SHARE, so testing in-place would scribble on the developer's
+#    branches.
+
+emulate -L zsh
+# Deliberately NOT err_return/no_unset: a failing assertion must be recorded and
+# the run must continue, so the report covers every case rather than the first.
+
+typeset -g REPO=${0:A:h:h}
+typeset -g VERBOSE=0
+[[ "${1:-}" == (-v|--verbose) ]] && VERBOSE=1
+
+typeset -g WORK PREFIX BIN BIN_ALT ZDOT TESTREPO FAKEBIN PYTHON
+typeset -g _out="" _rc=0
+typeset -gi PASSED=0 FAILED=0 SKIPPED=0
+typeset -ga FAILURES=()
+
+# PATH without homebrew, so fzf is absent and the no-picker paths are reachable.
+typeset -g BARE_PATH=/usr/bin:/bin:/usr/sbin:/sbin
+
+# ---------------------------------------------------------------------------
+# reporting
+# ---------------------------------------------------------------------------
+
+_c() { [[ -t 1 && -z "$NO_COLOR" ]] && print -n -- $'\e['"$1"'m'"$2"$'\e[0m' || print -n -- "$2"; }
+
+pass() {
+  (( PASSED++ ))
+  print -- "$(_c 32 '  ✓') $1"
+  if (( VERBOSE )) && [[ -n "$_out" ]]; then
+    print -r -- "${(F)${(f)_out}/#/        }"
+  fi
+}
+fail() {
+  (( FAILED++ ))
+  FAILURES+=("$1")
+  print -- "$(_c 31 '  ✗') $1"
+  print -- "      rc=$_rc  output:"
+  print -r -- "${(F)${(f)_out}/#/        }"
+}
+skip() { (( SKIPPED++ )); print -- "$(_c 33 '  ‑') $1 (skipped)" }
+group() { print; print -- "$(_c '1;36' "▸ $1")" }
+
+assert_rc() {
+  local want=$1 label=$2
+  (( _rc == want )) && pass "$label — rc=$want" || fail "$label — expected rc=$want, got rc=$_rc"
+}
+assert_has() {
+  local needle=$1 label=$2
+  [[ "$_out" == *"$needle"* ]] && pass "$label — output has '$needle'" \
+    || fail "$label — output missing '$needle'"
+}
+assert_lacks() {
+  local needle=$1 label=$2
+  [[ "$_out" != *"$needle"* ]] && pass "$label — output free of '$needle'" \
+    || fail "$label — output unexpectedly contains '$needle'"
+}
+assert_branch() {
+  local want=$1 label=$2 got
+  got=$(git -C "$TESTREPO" rev-parse --abbrev-ref HEAD)
+  [[ "$got" == "$want" ]] && pass "$label — on '$want'" \
+    || fail "$label — expected branch '$want', on '$got'"
+}
+assert_eq() {
+  local a=$1 b=$2 label=$3
+  [[ "$a" == "$b" ]] && pass "$label" || fail "$label — '$a' != '$b'"
+}
+
+# ---------------------------------------------------------------------------
+# invocation modes — each sets $_out (stdout+stderr) and $_rc
+# ---------------------------------------------------------------------------
+
+# The installed executable, run directly. No TTY, no shell rc files.
+run_exec() {
+  _out=$(cd "$TESTREPO" && PATH="$BARE_PATH" "$BIN/gt" "$@" 2>&1 </dev/null) && _rc=0 || _rc=$?
+}
+
+# Non-interactive shell resolving `gt` from PATH. This is the case that used to
+# fail outright with "gt: command not found".
+run_zshc() {
+  _out=$(PATH="$BIN:$BARE_PATH" zsh -c 'cd "$1" || exit 99; shift; gt "$@"' \
+    zsh "$TESTREPO" "$@" 2>&1 </dev/null) && _rc=0 || _rc=$?
+}
+
+# Interactive-shaped shell with the library sourced from its .zshrc. $BIN is on
+# PATH on purpose: if the executable ever won here, the shell function would have
+# stopped shadowing it and `gt co` would no longer change the caller's branch.
+run_sourced() {
+  _out=$(PATH="$BIN:$BARE_PATH" ZDOTDIR="$ZDOT" zsh -ic 'cd "$1" || exit 99; shift; gt "$@"' \
+    zsh "$TESTREPO" "$@" 2>&1 </dev/null) && _rc=0 || _rc=$?
+}
+
+# Real terminal. $1 is typed into the pty ("" for none); $2.. are gt's arguments.
+# $FAKEBIN is first on PATH so `fzf` is a deterministic stub instead of a UI.
+run_pty() {
+  local typed=$1; shift
+  _out=$(GT_PTY_INPUT="$typed" PATH="$FAKEBIN:$BARE_PATH" \
+    "$PYTHON" "$REPO/test/pty_run.py" "$TESTREPO" "$BIN/gt" "$@" 2>&1) && _rc=0 || _rc=$?
+}
+
+# Real terminal with NO fzf on PATH, to reach the numbered-picker fallback.
+run_pty_nofzf() {
+  local typed=$1; shift
+  _out=$(GT_PTY_INPUT="$typed" PATH="$BARE_PATH" \
+    "$PYTHON" "$REPO/test/pty_run.py" "$TESTREPO" "$BIN/gt" "$@" 2>&1) && _rc=0 || _rc=$?
+}
+
+# ---------------------------------------------------------------------------
+# fixtures
+# ---------------------------------------------------------------------------
+
+g() { git -C "$TESTREPO" "$@" }
+
+# Fresh repo on trunk `main` with a single commit.
+fixture_new() {
+  rm -rf "$TESTREPO"
+  mkdir -p "$TESTREPO"
+  g init -q -b main
+  g config user.email test@example.com
+  g config user.name "git-stack test"
+  g config commit.gpgsign false
+  print -- L1 > "$TESTREPO/shared.txt"
+  g add -A
+  g commit -q -m base
+}
+
+# main -> lower -> upper (a linear 3-branch stack), left on `upper`.
+fixture_linear() {
+  fixture_new
+  print -- LOWER > "$TESTREPO/shared.txt"
+  run_exec c lower -a -m lower
+  print -- UPPER > "$TESTREPO/shared.txt"
+  run_exec c upper -a -m upper
+}
+
+# main with TWO children, `alpha` and `beta` — the ambiguous shape. Left on main.
+fixture_forked() {
+  fixture_new
+  print -- A > "$TESTREPO/a.txt"
+  run_exec c alpha -a -m alpha
+  g checkout -q main
+  print -- B > "$TESTREPO/b.txt"
+  run_exec c beta -a -m beta
+  g checkout -q main
+}
+
+# ---------------------------------------------------------------------------
+# setup
+# ---------------------------------------------------------------------------
+
+WORK=$(mktemp -d) || { print -u2 "cannot mktemp"; exit 1 }
+PREFIX=$WORK/prefix
+BIN=$WORK/bin
+BIN_ALT=$WORK/bin-occupied
+ZDOT=$WORK/zdotdir
+TESTREPO=$WORK/repo
+FAKEBIN=$WORK/fakebin
+mkdir -p "$ZDOT" "$FAKEBIN"
+
+cleanup() { [[ -n "$WORK" && "$WORK" == /*/* ]] && rm -rf "$WORK" }
+trap cleanup EXIT INT TERM
+
+export GT_TRUNK=main   # no origin in the fixtures; be explicit anyway
+export NO_COLOR=1      # stable, comparable output across modes
+unset GIT_DIR GIT_WORK_TREE 2>/dev/null || true
+
+PYTHON=$(command -v python3 2>/dev/null) || PYTHON=""
+
+# Deterministic stand-in for fzf: "select the first candidate".
+cat > "$FAKEBIN/fzf" <<'STUB'
+#!/bin/sh
+# Test stub: behave like fzf with the first line already selected.
+head -n 1
+STUB
+chmod +x "$FAKEBIN/fzf"
+ln -sf /usr/bin/git "$FAKEBIN/git" 2>/dev/null || true
+
+print -- "$(_c 1 'git-stack test suite')"
+print -- "  repo:      $REPO"
+print -- "  sandbox:   $WORK"
+print -- "  python3:   ${PYTHON:-(absent — pty cases will skip)}"
+
+# ---------------------------------------------------------------------------
+group "install into a throwaway prefix"
+# ---------------------------------------------------------------------------
+
+_out=$(GIT_STACK_DIR="$PREFIX" GIT_STACK_BIN="$BIN" ZDOTDIR="$ZDOT" \
+  bash "$REPO/install.sh" </dev/null 2>&1) && _rc=0 || _rc=$?
+assert_rc 0 "install.sh runs non-interactively"
+assert_has "Linked $BIN/gt" "install.sh links the executable"
+
+[[ -L "$BIN/gt" ]] && pass "gt is a symlink (one implementation, no copy to drift)" \
+  || fail "gt is not a symlink"
+assert_eq "$(readlink "$BIN/gt")" "$PREFIX/git-stack.zsh" "symlink points at the installed library"
+[[ -x "$BIN/gt" ]] && pass "gt is executable" || fail "gt is not executable"
+
+_out=$(<"$ZDOT/.zshrc"); _rc=0
+assert_has "source $PREFIX/git-stack.zsh" "install.sh wires the sourced block into .zshrc"
+
+# Nothing may exist outside the sandbox.
+_out=""; _rc=0
+[[ ! -e "$WORK/../git-stack" ]] && pass "install stayed inside the sandbox" || fail "install escaped the sandbox"
+
+# A foreign `gt` (Graphite, say) must survive an install.
+mkdir -p "$BIN_ALT"
+printf '#!/bin/sh\necho graphite\n' > "$BIN_ALT/gt"; chmod +x "$BIN_ALT/gt"
+_out=$(GIT_STACK_DIR="$PREFIX" GIT_STACK_BIN="$BIN_ALT" ZDOTDIR="$ZDOT" \
+  bash "$REPO/install.sh" </dev/null 2>&1) && _rc=0 || _rc=$?
+assert_has "already exists and is not ours" "install.sh refuses to clobber a foreign gt"
+[[ ! -L "$BIN_ALT/gt" ]] && pass "foreign gt left in place" || fail "foreign gt was replaced"
+
+# ---------------------------------------------------------------------------
+group "entry points: the executable, and the function that must still win"
+# ---------------------------------------------------------------------------
+
+print -- "source $PREFIX/git-stack.zsh" > "$ZDOT/.zshrc"
+fixture_new
+
+run_exec help
+assert_rc 0 "exec: gt help"
+assert_has "Graphite-lite" "exec: gt help prints usage"
+
+# The original bug: a zsh function is invisible to a non-interactive shell.
+run_zshc help
+assert_rc 0 "zsh -c: gt help resolves from PATH"
+assert_has "Graphite-lite" "zsh -c: gt help prints usage"
+
+_out=$(PATH="$BIN:$BARE_PATH" zsh -c 'command -v gt' 2>&1 </dev/null) && _rc=0 || _rc=$?
+assert_rc 0 "zsh -c: command -v gt succeeds (was 'command not found')"
+assert_has "$BIN/gt" "zsh -c: resolves to the installed executable"
+
+_out=$(PATH="$BIN:$BARE_PATH" ZDOTDIR="$ZDOT" zsh -ic 'whence -w gt' 2>&1 </dev/null) && _rc=0 || _rc=$?
+assert_has "gt: function" "zsh -ic: gt is still a FUNCTION, shadowing the PATH executable"
+
+run_sourced help
+assert_rc 0 "zsh -ic: gt help"
+assert_has "Graphite-lite" "zsh -ic: gt help prints usage"
+
+# Same dispatcher, so the two entry points must not disagree.
+fixture_linear
+typeset -g exec_ls src_ls
+run_exec ls; exec_ls=$_out
+run_sourced ls; src_ls=$_out
+assert_eq "$exec_ls" "$src_ls" "exec and sourced agree on 'gt ls'"
+
+run_exec status
+assert_rc 0 "exec: unknown subcommand still falls through to git"
+assert_has "On branch" "exec: gt status reached git"
+
+# ---------------------------------------------------------------------------
+group "gt co without a TTY must demand an explicit branch"
+# ---------------------------------------------------------------------------
+
+fixture_linear
+g checkout -q main
+
+run_exec co
+assert_rc 2 "exec: bare 'gt co' refuses"
+assert_has "a branch argument is required" "exec: bare 'gt co' explains why"
+assert_has "lower" "exec: bare 'gt co' lists the candidates"
+assert_lacks "Cancelled." "exec: bare 'gt co' does not read EOF as a cancel"
+assert_branch main "exec: bare 'gt co' did not move HEAD"
+
+run_zshc co
+assert_rc 2 "zsh -c: bare 'gt co' refuses"
+
+run_exec co lower
+assert_rc 0 "exec: 'gt co lower' works"
+assert_branch lower "exec: 'gt co lower' moved HEAD"
+
+# The picker itself must be untouched for the human.
+if [[ -n "$PYTHON" ]]; then
+  # With fzf present, gt co must still use it.
+  g checkout -q main
+  run_pty "" co
+  assert_rc 0 "pty+fzf: 'gt co' still uses the fzf picker"
+  [[ "$(g rev-parse --abbrev-ref HEAD)" != main ]] && pass "pty+fzf: selection checked out" \
+    || fail "pty+fzf: branch did not change"
+
+  # Without fzf, the numbered picker must still prompt and read a choice.
+  g checkout -q main
+  run_pty_nofzf $'2\n' co
+  assert_rc 0 "pty: numbered picker accepts a choice"
+  assert_has "Checkout [1-" "pty: numbered picker still prompts"
+  [[ "$(g rev-parse --abbrev-ref HEAD)" != main ]] && pass "pty: picker checked a branch out" \
+    || fail "pty: picker did not change branch"
+
+  g checkout -q main
+  run_pty_nofzf $'99\n' co
+  assert_rc 1 "pty: an out-of-range choice cancels"
+  assert_has "Cancelled." "pty: cancel message preserved"
+  assert_branch main "pty: cancel left HEAD alone"
+else
+  skip "pty: gt co pickers"
+fi
+
+# ---------------------------------------------------------------------------
+group "ambiguous upstack must fail, never guess (the silent-wrong-branch bug)"
+# ---------------------------------------------------------------------------
+
+fixture_forked
+
+run_exec up
+assert_rc 3 "exec: 'gt up' with two children fails as ambiguous"
+assert_has "refusing to guess" "exec: 'gt up' says why"
+assert_has "alpha" "exec: 'gt up' lists alpha"
+assert_has "beta" "exec: 'gt up' lists beta"
+assert_branch main "exec: 'gt up' did NOT move HEAD to an arbitrary child"
+
+run_zshc up
+assert_rc 3 "zsh -c: 'gt up' ambiguous"
+assert_branch main "zsh -c: 'gt up' did not move HEAD"
+
+run_sourced up
+assert_rc 3 "zsh -ic: 'gt up' ambiguous (same answer sourced)"
+assert_branch main "zsh -ic: 'gt up' did not move HEAD"
+
+run_exec top
+assert_rc 3 "exec: 'gt top' with two children fails as ambiguous"
+assert_branch main "exec: 'gt top' did NOT move HEAD"
+
+run_exec bottom
+assert_rc 3 "exec: 'gt bottom' from trunk with two children is ambiguous"
+assert_branch main "exec: 'gt bottom' did NOT move HEAD"
+
+# With a terminal and a picker, the human still gets to choose.
+if [[ -n "$PYTHON" ]]; then
+  g checkout -q main
+  run_pty "" up
+  assert_rc 0 "pty: 'gt up' uses the fzf picker when there IS a tty"
+  assert_branch alpha "pty: picker's selection was honoured"
+else
+  skip "pty: gt up picker"
+fi
+
+# Unambiguous navigation is unaffected.
+fixture_linear
+g checkout -q main
+run_exec up
+assert_rc 0 "exec: 'gt up' with one child moves"
+assert_branch lower "exec: 'gt up' landed on lower"
+run_exec up
+assert_branch upper "exec: second 'gt up' landed on upper"
+run_exec up
+assert_rc 1 "exec: 'gt up' at the top reports it"
+assert_has "Already at the top" "exec: top-of-stack message"
+run_exec down 2
+assert_rc 0 "exec: 'gt down 2' works"
+assert_branch main "exec: 'gt down 2' reached trunk"
+run_exec down
+assert_rc 1 "exec: 'gt down' at the bottom reports it"
+run_exec top
+assert_rc 0 "exec: 'gt top' climbs a linear stack"
+assert_branch upper "exec: 'gt top' reached upper"
+run_exec bottom
+assert_rc 0 "exec: 'gt bottom' descends"
+assert_branch lower "exec: 'gt bottom' reached lower"
+
+# ---------------------------------------------------------------------------
+group "commit paths must not reach for an editor"
+# ---------------------------------------------------------------------------
+
+fixture_new
+print -- CHANGED > "$TESTREPO/shared.txt"
+g add -A
+run_exec c newbranch
+assert_rc 2 "exec: 'gt c' with staged changes and no -m refuses"
+assert_has "without a message" "exec: 'gt c' explains"
+assert_branch main "exec: 'gt c' did not create/switch branches before failing"
+[[ -z "$(g branch --list newbranch)" ]] && pass "exec: no half-created branch left behind" \
+  || fail "exec: branch was created anyway"
+_out=$(g diff --cached --name-only); _rc=0
+assert_has "shared.txt" "exec: staged changes survived the refusal"
+
+run_zshc c newbranch
+assert_rc 2 "zsh -c: 'gt c' with staged changes and no -m refuses"
+
+run_exec c newbranch -m "a real message"
+assert_rc 0 "exec: 'gt c -m' commits"
+assert_branch newbranch "exec: 'gt c -m' switched to the new branch"
+_out=$(g log -1 --format=%s); _rc=0
+assert_has "a real message" "exec: commit message applied"
+
+# Deliberately still allowed: an empty branch to commit into later.
+fixture_new
+run_exec c empties
+assert_rc 0 "exec: 'gt c <name>' with nothing staged still makes an empty branch"
+assert_branch empties "exec: empty-branch workflow preserved"
+
+# gt m: amend needs no message (--no-edit), -c always does.
+fixture_linear
+print -- MORE >> "$TESTREPO/shared.txt"
+run_exec m -a
+assert_rc 0 "exec: 'gt m -a' amends without -m (uses --no-edit)"
+
+print -- EVENMORE >> "$TESTREPO/shared.txt"
+run_exec m -c -a
+assert_rc 2 "exec: 'gt m -c' without -m refuses"
+assert_has "a message is required" "exec: 'gt m -c' explains"
+
+run_exec m -c -a -m "brand new commit"
+assert_rc 0 "exec: 'gt m -c -m' commits"
+_out=$(g log -1 --format=%s); _rc=0
+assert_has "brand new commit" "exec: 'gt m -c -m' message applied"
+
+run_exec m
+assert_rc 1 "exec: 'gt m' with nothing staged errors"
+assert_has "No staged changes" "exec: 'gt m' explains"
+
+# ---------------------------------------------------------------------------
+group "restack exit codes"
+# ---------------------------------------------------------------------------
+
+# Amending the tip of a stack has nothing above it. This used to warn about a
+# branch named '' and still exit 0.
+fixture_linear
+print -- TIP >> "$TESTREPO/shared.txt"
+run_exec m -a
+assert_rc 0 "exec: amending the stack tip succeeds"
+assert_lacks "has no parent" "exec: no phantom empty-branch warning"
+assert_has "Nothing above to restack" "exec: correctly reports nothing above"
+
+# Amending the bottom restacks the branch above it.
+fixture_linear
+g checkout -q lower
+print -- LOWER2 > "$TESTREPO/lower-only.txt"
+g add -A
+run_exec m
+assert_rc 0 "exec: amending lower restacks upper"
+assert_has "restacking upper onto lower" "exec: restack ran for upper"
+assert_has "Stack restacked" "exec: success banner"
+
+run_exec restack
+assert_rc 0 "exec: 'gt restack' on a clean stack"
+run_exec restack --bogus
+assert_rc 1 "exec: unknown restack flag errors"
+assert_has "unknown restack flag" "exec: names the bad flag"
+
+# A skipped branch means the stack is not fully restacked.
+fixture_linear
+g checkout -q upper
+g config branch.upper.gtparent ghostbranch
+run_exec restack
+assert_rc 5 "exec: a skipped branch reports 'incomplete', not success"
+assert_has "partially restacked" "exec: partial-restack warning"
+assert_lacks "✅ Stack restacked." "exec: does not claim full success"
+
+run_exec continue
+assert_rc 1 "exec: 'gt continue' with nothing pending errors"
+assert_has "Nothing to continue" "exec: says so"
+
+# A genuine conflict: exit 4, then resume.
+fixture_linear
+g checkout -q lower
+print -- LOWER_CONFLICT > "$TESTREPO/shared.txt"
+g add -A
+run_exec m
+assert_rc 4 "exec: a restack conflict reports 'conflict'"
+assert_has "Conflict restacking 'upper'" "exec: names the conflicting branch"
+assert_has "gt continue" "exec: tells the caller how to resume"
+
+print -- RESOLVED > "$TESTREPO/shared.txt"
+g add shared.txt
+run_exec continue
+assert_rc 0 "exec: 'gt continue' finishes the restack"
+assert_has "Stack restacked" "exec: resumed to success"
+
+# ---------------------------------------------------------------------------
+group "interactive experience preserved on a real terminal"
+# ---------------------------------------------------------------------------
+
+if [[ -n "$PYTHON" ]]; then
+  # The daily flow: amend the bottom of a stack and let the rest restack.
+  fixture_linear
+  g checkout -q lower
+  print -- LOWERX > "$TESTREPO/lower-only.txt"
+  g add -A
+  run_pty "" m
+  assert_rc 0 "pty: 'gt m' amend-and-restack succeeds on a tty"
+  assert_has "restacking upper onto lower" "pty: restack still reported"
+  assert_has "Stack restacked" "pty: success banner unchanged"
+  assert_branch lower "pty: 'gt m' returned to the starting branch"
+
+  # Colour is emitted when stdout is a terminal (and only then).
+  fixture_linear
+  _out=$(PATH="$BARE_PATH" TERM=xterm-256color \
+    env -u NO_COLOR "$PYTHON" "$REPO/test/pty_run.py" "$TESTREPO" "$BIN/gt" ls 2>&1) \
+    && _rc=0 || _rc=$?
+  assert_rc 0 "pty: 'gt ls' on a tty"
+  [[ "$_out" == *$'\e['* ]] && pass "pty: 'gt ls' still emits ANSI colour on a tty" \
+    || fail "pty: 'gt ls' lost its colour"
+
+  run_exec ls
+  [[ "$_out" != *$'\e['* ]] && pass "exec: 'gt ls' stays plain when piped" \
+    || fail "exec: 'gt ls' coloured a non-tty"
+else
+  skip "pty: interactive experience cases"
+fi
+
+# ---------------------------------------------------------------------------
+group "misc dispatcher exit codes"
+# ---------------------------------------------------------------------------
+
+fixture_new
+g checkout -q -b loose
+run_exec track
+assert_rc 0 "exec: 'gt track' adopts a branch under trunk"
+assert_has "tracked 'loose'" "exec: track confirms"
+run_exec untrack
+assert_rc 0 "exec: 'gt untrack' removes metadata"
+g checkout -q main
+run_exec track
+assert_rc 1 "exec: 'gt track' refuses trunk"
+assert_has "Refusing to track trunk" "exec: explains the refusal"
+run_exec track nope-not-a-branch
+assert_rc 1 "exec: 'gt track' rejects a missing parent"
+
+run_exec submit
+assert_rc 1 "exec: 'gt submit' on trunk refuses"
+assert_has "Cannot submit trunk" "exec: explains"
+
+# ---------------------------------------------------------------------------
+group "uninstall cleans up only what it owns"
+# ---------------------------------------------------------------------------
+
+# The installed copy uninstalls itself, symlink included.
+_out=$(GIT_STACK_DIR="$PREFIX" GIT_STACK_BIN="$BIN" ZDOTDIR="$ZDOT" \
+  bash "$PREFIX/uninstall.sh" </dev/null 2>&1) && _rc=0 || _rc=$?
+assert_rc 0 "uninstall.sh runs"
+assert_has "Removed $BIN/gt" "uninstall.sh removes its symlink"
+[[ ! -e "$BIN/gt" ]] && pass "symlink gone" || fail "symlink still present"
+[[ ! -d "$PREFIX" ]] && pass "install prefix gone" || fail "install prefix still present"
+
+# A foreign gt is never ours to delete.
+_out=$(GIT_STACK_DIR="$WORK/absent" GIT_STACK_BIN="$BIN_ALT" ZDOTDIR="$ZDOT" \
+  bash "$REPO/uninstall.sh" </dev/null 2>&1) && _rc=0 || _rc=$?
+assert_has "not a git-stack symlink" "uninstall.sh leaves a foreign gt alone"
+[[ -e "$BIN_ALT/gt" ]] && pass "foreign gt survived uninstall" || fail "foreign gt was deleted"
+
+# ---------------------------------------------------------------------------
+# summary
+# ---------------------------------------------------------------------------
+
+print
+print -- "$(_c 1 'summary')  $(_c 32 "$PASSED passed")  $(_c 31 "$FAILED failed")  $(_c 33 "$SKIPPED skipped")"
+if (( FAILED )); then
+  print
+  print -- "$(_c 31 'failures:')"
+  for f in $FAILURES; do print -- "  - $f"; done
+  exit 1
+fi
+exit 0

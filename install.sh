@@ -14,6 +14,9 @@ REPO_URL="${GIT_STACK_URL:-https://github.com/${REPO_SLUG}.git}"
 # Private raw downloads need auth; prefer cloning or `gh api` (see README).
 RAW_BASE="${GIT_STACK_RAW:-https://raw.githubusercontent.com/${REPO_SLUG}/main}"
 INSTALL_DIR="${GIT_STACK_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/git-stack}"
+# Where the `gt` executable lands, for non-interactive callers (scripts, CI,
+# coding agents) that never source ~/.zshrc and so never see the shell function.
+BIN_DIR="${GIT_STACK_BIN:-$HOME/.local/bin}"
 ZSHRC="${ZDOTDIR:-$HOME}/.zshrc"
 MARKER_BEGIN="# >>> git-stack >>>"
 MARKER_END="# <<< git-stack <<<"
@@ -60,6 +63,34 @@ install_files() {
   chmod +x "$INSTALL_DIR/git-stack.zsh" 2>/dev/null || true
   [[ -f "$INSTALL_DIR/uninstall.sh" ]] && chmod +x "$INSTALL_DIR/uninstall.sh"
   ok "Installed to $INSTALL_DIR"
+}
+
+# git-stack.zsh is both a library and an executable, so the PATH entry is a
+# symlink to the one installed copy rather than a wrapper that could drift.
+install_bin() {
+  local link="$BIN_DIR/gt" target="$INSTALL_DIR/git-stack.zsh"
+
+  if [[ -e "$link" || -L "$link" ]]; then
+    local existing=""
+    existing="$(readlink "$link" 2>/dev/null || true)"
+    if [[ "$existing" != "$target" ]]; then
+      # Could be Graphite's real `gt`, or someone else's script. Never clobber it.
+      warn "$link already exists and is not ours — leaving it alone"
+      info "Remove it (or set GIT_STACK_BIN=<dir>) to get the gt executable"
+      info "Non-interactive callers can still use: $target"
+      return 0
+    fi
+  fi
+
+  mkdir -p "$BIN_DIR"
+  ln -sfn "$target" "$link"
+  ok "Linked $link -> $target"
+
+  case ":$PATH:" in
+    *":$BIN_DIR:"*) ok "$BIN_DIR is on PATH" ;;
+    *) warn "$BIN_DIR is not on your PATH — add it so agents/scripts can run gt"
+       info "echo 'export PATH=\"\$PATH:$BIN_DIR\"' >> $ZSHRC" ;;
+  esac
 }
 
 wire_zshrc() {
@@ -127,11 +158,14 @@ check_deps() {
     fi
   fi
 
-  # Graphite collision
+  # Graphite collision. Resolve symlinks before judging: our own PATH entry is a
+  # symlink whose name says nothing about where it points.
   if command -v gt >/dev/null 2>&1 && [[ "$(type -t gt 2>/dev/null || true)" != "function" ]]; then
-    local gt_path
+    local gt_path gt_real
     gt_path=$(command -v gt)
-    if [[ "$gt_path" != *git-stack* ]]; then
+    gt_real="$(readlink "$gt_path" 2>/dev/null || true)"
+    [[ -n "$gt_real" ]] || gt_real="$gt_path"
+    if [[ "$gt_real" != *git-stack* ]]; then
       warn "A 'gt' binary already exists at $gt_path"
       info "Uninstall Graphite first if you want this tool: brew uninstall graphite"
     fi
@@ -188,6 +222,7 @@ ensure_claude_login() {
 main() {
   bold "Installing git-stack"
   install_files
+  install_bin
   wire_zshrc
   echo
   check_deps
@@ -198,6 +233,7 @@ main() {
   info "Reload your shell:  source $ZSHRC"
   info "Then try:           gt help"
   info "Submit with AI:     gt ss --ai"
+  info "For scripts/agents: $BIN_DIR/gt help  (no shell setup needed)"
   info "Uninstall:          $INSTALL_DIR/uninstall.sh"
 }
 

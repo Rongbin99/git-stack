@@ -47,10 +47,11 @@ gh api -H "Accept: application/vnd.github.raw" repos/bryanwonggy/git-stack/conte
 The installer will:
 
 1. Install into `~/.local/share/git-stack`
-2. Add a sourced block to `~/.zshrc`
-3. Check deps (`zsh`, `git`, `gh`, `jq`, `fzf`, `claude`)
-4. Offer to install the `gh stack` extension
-5. **Prompt you to log in to Claude** (`claude auth login`) so `gt ss --ai` works
+2. Symlink `~/.local/bin/gt` → the installed `git-stack.zsh` (the executable, for scripts and agents)
+3. Add a sourced block to `~/.zshrc`
+4. Check deps (`zsh`, `git`, `gh`, `jq`, `fzf`, `claude`)
+5. Offer to install the `gh stack` extension
+6. **Prompt you to log in to Claude** (`claude auth login`) so `gt ss --ai` works
 
 Then:
 
@@ -58,6 +59,10 @@ Then:
 source ~/.zshrc
 gt help
 ```
+
+Override the executable's location with `GIT_STACK_BIN=/some/dir`. If something
+else already owns `gt` there (Graphite, say), the installer leaves it alone and
+tells you.
 
 ### Uninstall
 
@@ -69,7 +74,7 @@ gt help
 
 | Tool | Required | Notes |
 |---|---|---|
-| zsh | yes | script is sourced as shell functions |
+| zsh | yes | sourced as shell functions, and run as the `gt` executable |
 | git | yes | |
 | [gh](https://cli.github.com/) | yes | submit / sync / PR state |
 | [jq](https://jqlang.github.io/jq/) | for `--ai` | |
@@ -111,6 +116,74 @@ claude auth login
 claude auth status
 ```
 
+## Scripts, CI and coding agents
+
+Interactively, `gt` is a **zsh function** — it has to be, so `gt co` can change
+your shell's branch. But functions don't exist for anything that doesn't source
+your `~/.zshrc`, which is why a non-interactive shell used to just say
+`gt: command not found`:
+
+```bash
+zsh -ic 'command -v gt'   # ok — function
+zsh -c  'command -v gt'   # used to fail
+```
+
+So `git-stack.zsh` is now **both** a sourceable library and an executable, and
+`install.sh` puts it on `PATH` as `gt`. Same file, same dispatcher — nothing to
+keep in sync. The shell function still shadows the executable interactively, so
+nothing about the human experience changes.
+
+```bash
+zsh -c 'gt ls'            # works
+~/.local/bin/gt restack   # works
+```
+
+### Nothing prompts without a terminal
+
+Where `gt` would have asked a human, it now refuses and says what to pass
+instead, rather than hanging or guessing:
+
+| Command | With a terminal | Without one |
+|---|---|---|
+| `gt co` (no argument) | fzf / numbered picker | lists branches, exits **2** — pass `gt co <branch>` |
+| `gt up` / `gt top` at a fork | fzf picker | lists candidates, exits **3** — pass `gt co <branch>` |
+| `gt c` with staged changes, no `-m` | opens your editor | exits **2** — pass `-m "msg"` |
+| `gt m -c` without `-m` | opens your editor | exits **2** — pass `-m "msg"` |
+
+`gt up`/`gt top` at a fork previously picked the first child **silently and
+exited 0**, which landed you on the wrong branch and called it success.
+
+### Exit codes
+
+| Code | Meaning |
+|---|---|
+| 0 | success |
+| 1 | error — usage, refusal, or a failed `git`/`gh` command |
+| 2 | needs explicit input — no TTY, so we can't prompt |
+| 3 | ambiguous — several branches upstack; name one |
+| 4 | conflict — restack stopped mid-rebase; resolve, then `gt continue` |
+| 5 | incomplete — restack ran but skipped branches with broken metadata |
+
+Diagnostics go to stderr, so `$(gt ...)` stays parseable.
+
+## Tests
+
+```bash
+./test/gt-test.zsh        # add -v to see each case's output
+```
+
+Self-contained: it builds a throwaway `git init` repo and a throwaway install
+prefix under one `mktemp -d`, and never touches your real installation. Each case
+runs through the executable, a non-interactive `zsh -c`, an interactive-shaped
+`zsh -ic` with the library sourced, and — via `test/pty_run.py` — a **real pty**,
+which is the only way to exercise the fzf and numbered pickers and prove they
+still behave for a human.
+
+> Run it outside a git worktree of a clone you care about. Stack state lives in
+> git config, and worktrees of one clone **share** `.git/config` unless
+> `extensions.worktreeConfig` is set — so two agents stacking in different
+> worktrees of the same clone will collide in `branch.<name>.gtparent`.
+
 ## How state is stored
 
 Per branch, two git-config keys:
@@ -141,6 +214,7 @@ gh repo clone bryanwonggy/git-stack
 cd git-stack
 git checkout -b your-change
 # edit git-stack.zsh / install.sh / …
+./test/gt-test.zsh           # must stay green
 # (use ./install.sh from a clone)   # if you changed installable files
 git add -A && git commit -m "describe the change"
 git push -u origin HEAD
