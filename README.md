@@ -14,14 +14,31 @@ gt co                    # interactive checkout (Graphite-style picker)
 
 Repo is **private** (this repo was originally private), so colleagues need access first: invite them under the repo's Settings → Collaborators, or ask an org admin to transfer it into `your-org`.
 
-**From a clone (recommended):**
+### From a local checkout
+
+From a clone of this repo:
+
+```bash
+# (use ./install.sh from a clone)
+
+```
+
+Then run:
+
+```bash
+./install.sh
+```
+
+
+
+### From a clone
 
 ```bash
 gh repo clone bryanwonggy/git-stack
 cd git-stack && ./install.sh
 ```
 
-**One-liner** (needs a GitHub-authenticated `curl` / `gh`):
+### Authenticated one-liner
 
 ```bash
 gh api -H "Accept: application/vnd.github.raw" repos/bryanwonggy/git-stack/contents/install.sh | bash
