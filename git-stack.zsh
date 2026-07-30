@@ -30,7 +30,9 @@
 # pickers, `git commit`'s editor) refuses rather than guessing when stdin is not a
 # TTY. Exit codes are a stable contract for scripted callers:
 #   0  success
-#   1  error — usage, refusal, or a failed git/gh command
+#   1  error — usage, refusal, or a failed git/gh command. Also: a `gt c -m` that
+#      ended up committing nothing (the branch is still created), and a `gt sync`
+#      whose trunk would not fast-forward (it warns, does the rest, then reports).
 #   2  needs explicit input — no TTY, so we cannot prompt (pass a branch or -m)
 #   3  ambiguous — several upstack children; pass an explicit branch
 #   4  conflict — restack stopped mid-rebase; resolve, then `gt continue`
@@ -382,6 +384,17 @@ _gt_parse_flags() {
   return $GT_EX_OK
 }
 
+# Would the `git commit` below have something to commit? Called BEFORE `git add
+# -A`, so with -a the question is about the worktree (untracked files included,
+# since -A would stage them) rather than the index.
+_gt_pending_commit() {
+  if (( _gt_all )); then
+    [[ -n "$(git status --porcelain 2>/dev/null)" ]]
+  else
+    ! git diff --cached --quiet 2>/dev/null
+  fi
+}
+
 _gt_create() {
   _gt_parse_flags "$@" || return 1
 
@@ -389,24 +402,27 @@ _gt_create() {
   (( ${#_gt_pos} )) && name=$_gt_pos[1]
   parent=$(_gt_cur)
 
-  (( _gt_all )) && git add -A
   if [[ -z "$name" && $_gt_msg_set -eq 1 ]]; then
     name=$(_gt_slug "$_gt_msg")
     auto_name=1
   fi
   [[ -n "$name" ]] || { _gt_err "Need a branch name or -m message."; return $GT_EX_ERR; }
 
-  # With staged content but no -m, `git commit` below opens an editor. With no
+  # With content to commit but no -m, `git commit` below opens an editor. With no
   # TTY that dies with an opaque "empty commit message" — and we used to carry
   # on, leaving the changes uncommitted on a fresh branch and still exiting 0.
-  # Bail out before creating the branch. `gt c <name>` with nothing staged is
-  # still allowed: it deliberately makes an empty branch to commit into later.
-  if (( ! _gt_msg_set )) && ! _gt_have_tty && ! git diff --cached --quiet 2>/dev/null; then
+  # Refuse before creating the branch and before staging, so nothing is mutated:
+  # with -a that means asking the worktree, since the index is still untouched
+  # here. `gt c <name>` with nothing to commit is still allowed: it deliberately
+  # makes an empty branch to commit into later.
+  if (( ! _gt_msg_set )) && ! _gt_have_tty && _gt_pending_commit; then
     _gt_err "gt c: refusing to commit staged changes without a message."
     _gt_err "  No TTY here, so git cannot open an editor."
     _gt_err "  Run: gt c $name -m \"your message\""
     return $GT_EX_NEEDS_INPUT
   fi
+
+  (( _gt_all )) && git add -A
 
   if (( auto_name )); then
     name="$(date +%m-%d)-$name"
@@ -416,9 +432,14 @@ _gt_create() {
   fi
 
   git checkout -b "$name" || return $GT_EX_ERR
+  local wanted_commit=0
   if (( _gt_msg_set )); then
     if ! git commit -m "$_gt_msg"; then
       print -- "(no commit — branch '$name' created empty; add changes and 'gt m' later)"
+      # Passing -m states an intent to commit, so producing no commit failed that
+      # intent and must not report success. The branch and its metadata are still
+      # created, so the "branch now, fill it later" flow is visually unchanged.
+      wanted_commit=1
     fi
   else
     if ! git commit; then
@@ -428,12 +449,23 @@ _gt_create() {
   git config branch.$name.gtparent "$parent" || return $GT_EX_ERR
   git config branch.$name.gtbase "$(git rev-parse "$parent")" || return $GT_EX_ERR
   print -- "◉ created '$name' on top of '$parent'"
+  (( wanted_commit )) && return $GT_EX_ERR
   return $GT_EX_OK
 }
 
 _gt_modify() {
   _gt_parse_flags "$@" || return 1
   (( ${#_gt_pos} == 0 )) || { _gt_err "gt modify does not take a branch name"; return $GT_EX_ERR; }
+
+  # `gt m -c` always writes a new commit, so it always needs a message; bare
+  # `git commit` would reach for an editor we have no terminal for. Asked before
+  # `git add -A` below, so a refusal leaves the index exactly as it was — the
+  # message is required regardless of what is staged, so nothing is lost.
+  if (( _gt_newc )) && (( ! _gt_msg_set )) && ! _gt_have_tty; then
+    _gt_err "gt m -c: a message is required when there is no TTY."
+    _gt_err "  Run: gt m -c -m \"your message\"   (add -a to stage everything)"
+    return $GT_EX_NEEDS_INPUT
+  fi
 
   (( _gt_all )) && git add -A
 
@@ -442,13 +474,6 @@ _gt_modify() {
     if (( _gt_msg_set )); then
       git commit -m "$_gt_msg" || return $GT_EX_ERR
     else
-      # `gt m -c` always writes a new commit, so it always needs a message; bare
-      # `git commit` would reach for an editor we have no terminal for.
-      if ! _gt_have_tty; then
-        _gt_err "gt m -c: a message is required when there is no TTY."
-        _gt_err "  Run: gt m -c -m \"your message\"   (add -a to stage everything)"
-        return $GT_EX_NEEDS_INPUT
-      fi
       git commit || return $GT_EX_ERR
     fi
   else
@@ -1045,10 +1070,20 @@ _gt_pr_state() {
 }
 
 _gt_sync() {
-  local trunk cur rc=0; trunk=$(_gt_trunk); cur=$(_gt_cur)
+  local trunk cur rc=0 degraded=0; trunk=$(_gt_trunk); cur=$(_gt_cur)
   git fetch --prune origin || return $GT_EX_ERR
-  git checkout "$trunk" || return $GT_EX_ERR
-  git merge --ff-only "origin/$trunk" || return $GT_EX_ERR
+  # A trunk that won't fast-forward (someone committed straight to it) is not a
+  # reason to skip the prune and restack — those still do useful work. Warn, carry
+  # on, and remember it so the final status tells a scripted caller that the sync
+  # was not complete.
+  if ! git checkout "$trunk"; then
+    _gt_err "⚠️  gt sync: could not check out '$trunk' — skipping the trunk fast-forward."
+    degraded=1
+  elif ! git merge --ff-only "origin/$trunk"; then
+    _gt_err "⚠️  gt sync: '$trunk' is not a fast-forward of 'origin/$trunk' — left as-is."
+    _gt_err "  Reconcile it yourself (git rebase / git merge / git push), then re-run gt sync."
+    degraded=1
+  fi
 
   local finished=() b st
   local -A why
@@ -1085,11 +1120,17 @@ _gt_sync() {
   # Propagate the restack result. This used to be discarded, so a sync that
   # stopped on a conflict still reported success to whoever called it.
   _gt_restack_from "$trunk" || rc=$?
-  if (( rc )); then
-    # Mid-rebase: leave the working tree where the conflict is, don't checkout.
+  # GT_EX_CONFLICT is the ONLY result that must not check out: a rebase is still
+  # in progress and the working tree has to stay on the conflicting branch for
+  # `gt continue`. Every other result — including GT_EX_INCOMPLETE, where
+  # _gt_process_queue has already drained the queue and put us back on trunk —
+  # owes the caller the branch they started on.
+  if (( rc == GT_EX_CONFLICT )); then
     return $rc
   fi
   git checkout -q "$cur" 2>/dev/null || git checkout -q "$trunk" || return $GT_EX_ERR
+  (( rc )) && return $rc
+  (( degraded )) && return $GT_EX_ERR
   return $GT_EX_OK
 }
 

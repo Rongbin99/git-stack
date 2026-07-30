@@ -26,6 +26,24 @@ ok()   { printf '  ✓ %s\n' "$*"; }
 warn() { printf '  ⚠ %s\n' "$*"; }
 info() { printf '  → %s\n' "$*"; }
 
+# Non-zero when something a scripted install needs to know about went wrong. The
+# install still completes every step; only the final exit status changes.
+STATUS=0
+
+# Follow symlinks to the real file. Not `readlink -f`: that is GNU-only, and the
+# macOS this installs on ships the BSD readlink without it.
+resolve_path() {
+  local p=$1 t n=0
+  while [[ -L "$p" ]] && (( n++ < 32 )); do
+    t="$(readlink "$p")"
+    case "$t" in
+      /*) p=$t ;;
+      *)  p="$(cd "$(dirname "$p")" && pwd)/$t" ;;
+    esac
+  done
+  printf '%s\n' "$p"
+}
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd || true)"
 
 need_cmd() {
@@ -87,10 +105,34 @@ install_bin() {
   ok "Linked $link -> $target"
 
   case ":$PATH:" in
-    *":$BIN_DIR:"*) ok "$BIN_DIR is on PATH" ;;
+    *":$BIN_DIR:"*) ;;
     *) warn "$BIN_DIR is not on your PATH — add it so agents/scripts can run gt"
-       info "echo 'export PATH=\"\$PATH:$BIN_DIR\"' >> $ZSHRC" ;;
+       info "echo 'export PATH=\"\$PATH:$BIN_DIR\"' >> $ZSHRC"
+       return 0 ;;
   esac
+
+  # On PATH is not the same as reachable. An earlier PATH entry — Graphite's own
+  # `gt`, most likely — silently wins for exactly the scripted callers this link
+  # exists for, so check what `gt` actually resolves to. Compare resolved paths:
+  # our own entry is a symlink whose name says nothing about its target.
+  local winner=""
+  winner="$(command -v gt 2>/dev/null || true)"
+  if [[ -z "$winner" ]]; then
+    warn "'gt' still does not resolve on PATH even though $BIN_DIR is on it"
+    info "Check that $BIN_DIR and $target are readable and executable"
+    info "Scripts can call it directly meanwhile: $link"
+    STATUS=1
+  elif [[ "$(resolve_path "$winner")" != "$(resolve_path "$link")" ]]; then
+    warn "'gt' resolves to $winner, NOT the link just made at $link"
+    info "$winner comes earlier on your PATH, so it will win for scripts and agents"
+    info "Fix: put $BIN_DIR first — export PATH=\"$BIN_DIR:\$PATH\" — or remove $winner"
+    info "(Graphite installs a 'gt' of its own: brew uninstall graphite)"
+    info "Until then, scripts must call this tool by path: $link"
+    STATUS=1
+  else
+    ok "$BIN_DIR is on PATH"
+  fi
+  return 0
 }
 
 wire_zshrc() {
@@ -235,6 +277,11 @@ main() {
   info "Submit with AI:     gt ss --ai"
   info "For scripts/agents: $BIN_DIR/gt help  (no shell setup needed)"
   info "Uninstall:          $INSTALL_DIR/uninstall.sh"
+  if [[ "$STATUS" != 0 ]]; then
+    echo
+    warn "Installed, but 'gt' is not reachable as expected (see above) — exiting $STATUS"
+  fi
+  return "$STATUS"
 }
 
 main "$@"

@@ -32,7 +32,7 @@ typeset -g REPO=${0:A:h:h}
 typeset -g VERBOSE=0
 [[ "${1:-}" == (-v|--verbose) ]] && VERBOSE=1
 
-typeset -g WORK PREFIX BIN BIN_ALT ZDOT TESTREPO FAKEBIN PYTHON
+typeset -g WORK PREFIX BIN BIN_ALT BIN_PATHED SHADOWBIN ZDOT TESTREPO FAKEBIN PYTHON
 typeset -g _out="" _rc=0
 typeset -gi PASSED=0 FAILED=0 SKIPPED=0
 typeset -ga FAILURES=()
@@ -155,6 +155,19 @@ fixture_linear() {
   run_exec c upper -a -m upper
 }
 
+# main -> lower, with a real (bare, local) origin so `gt sync` is reachable.
+# Left on `lower`.
+fixture_origin() {
+  fixture_new
+  rm -rf "$WORK/origin.git"
+  git init -q --bare "$WORK/origin.git"
+  g remote add origin "$WORK/origin.git"
+  g push -q origin main
+  g remote set-head origin main >/dev/null 2>&1 || true
+  print -- LOWER > "$TESTREPO/shared.txt"
+  run_exec c lower -a -m lower
+}
+
 # main with TWO children, `alpha` and `beta` — the ambiguous shape. Left on main.
 fixture_forked() {
   fixture_new
@@ -174,6 +187,8 @@ WORK=$(mktemp -d) || { print -u2 "cannot mktemp"; exit 1 }
 PREFIX=$WORK/prefix
 BIN=$WORK/bin
 BIN_ALT=$WORK/bin-occupied
+BIN_PATHED=$WORK/bin-onpath
+SHADOWBIN=$WORK/shadowbin
 ZDOT=$WORK/zdotdir
 TESTREPO=$WORK/repo
 FAKEBIN=$WORK/fakebin
@@ -230,6 +245,31 @@ _out=$(GIT_STACK_DIR="$PREFIX" GIT_STACK_BIN="$BIN_ALT" ZDOTDIR="$ZDOT" \
   bash "$REPO/install.sh" </dev/null 2>&1) && _rc=0 || _rc=$?
 assert_has "already exists and is not ours" "install.sh refuses to clobber a foreign gt"
 [[ ! -L "$BIN_ALT/gt" ]] && pass "foreign gt left in place" || fail "foreign gt was replaced"
+
+# "$BIN_DIR is on PATH" is not the same as "gt resolves to our link". With the bin
+# dir on PATH and nothing shadowing it, the installer confirms it and exits 0.
+_out=$(PATH="$BIN_PATHED:$BARE_PATH" GIT_STACK_DIR="$PREFIX" GIT_STACK_BIN="$BIN_PATHED" \
+  ZDOTDIR="$ZDOT" bash "$REPO/install.sh" </dev/null 2>&1) && _rc=0 || _rc=$?
+assert_rc 0 "install.sh exits 0 when gt really resolves to its own link"
+assert_has "$BIN_PATHED is on PATH" "install.sh confirms the link is reachable"
+
+# The mirror of the case above: a foreign `gt` EARLIER on PATH than our bin dir.
+# Graphite would do exactly this, and it silently wins for the scripted callers
+# this link exists for — so the installer must name it and exit non-zero, while
+# still finishing every install step.
+mkdir -p "$SHADOWBIN"
+printf '#!/bin/sh\necho graphite\n' > "$SHADOWBIN/gt"; chmod +x "$SHADOWBIN/gt"
+rm -f "$BIN_PATHED/gt"
+_out=$(PATH="$SHADOWBIN:$BIN_PATHED:$BARE_PATH" GIT_STACK_DIR="$PREFIX" GIT_STACK_BIN="$BIN_PATHED" \
+  ZDOTDIR="$ZDOT" bash "$REPO/install.sh" </dev/null 2>&1) && _rc=0 || _rc=$?
+assert_rc 1 "install.sh exits non-zero when another gt shadows the new link"
+assert_has "resolves to $SHADOWBIN/gt" "install.sh names the shadowing path"
+assert_has "will win" "install.sh says the shadow wins over the link"
+assert_lacks "$BIN_PATHED is on PATH" "install.sh drops the reassuring PATH line when shadowed"
+[[ -L "$BIN_PATHED/gt" ]] && pass "install.sh still linked gt despite the shadow" \
+  || fail "install.sh skipped linking"
+_out=$(<"$ZDOT/.zshrc"); _rc=0
+assert_has "source $PREFIX/git-stack.zsh" "install.sh still wired .zshrc despite the shadow"
 
 # ---------------------------------------------------------------------------
 group "entry points: the executable, and the function that must still win"
@@ -409,6 +449,27 @@ run_exec c empties
 assert_rc 0 "exec: 'gt c <name>' with nothing staged still makes an empty branch"
 assert_branch empties "exec: empty-branch workflow preserved"
 
+# ...but passing -m says you meant to commit, so committing nothing is a failure.
+# The branch and its metadata are still created — only the status changes.
+fixture_new
+run_exec c wanted -m "nothing to commit here"
+assert_rc 1 "exec: 'gt c -m' that commits nothing exits non-zero"
+assert_has "no commit" "exec: 'gt c -m' still prints the same note"
+assert_branch wanted "exec: 'gt c -m' still created and switched to the branch"
+_out=$(g config --get branch.wanted.gtparent); _rc=0
+assert_has main "exec: 'gt c -m' still wrote the stack metadata"
+
+# A refusal must not stage anything: -a is applied only after the guard passes.
+fixture_new
+print -- UNSTAGED > "$TESTREPO/shared.txt"
+run_exec c staged-by-a -a
+assert_rc 2 "exec: 'gt c -a' without -m refuses (worktree, not just index, is checked)"
+assert_has "without a message" "exec: 'gt c -a' explains"
+_out=$(g diff --cached --name-only); _rc=0
+assert_eq "$_out" "" "exec: refused 'gt c -a' left the index empty (nothing staged)"
+_out=$(g status --porcelain); _rc=0
+assert_has " M shared.txt" "exec: refused 'gt c -a' left the worktree change unstaged"
+
 # gt m: amend needs no message (--no-edit), -c always does.
 fixture_linear
 print -- MORE >> "$TESTREPO/shared.txt"
@@ -419,6 +480,12 @@ print -- EVENMORE >> "$TESTREPO/shared.txt"
 run_exec m -c -a
 assert_rc 2 "exec: 'gt m -c' without -m refuses"
 assert_has "a message is required" "exec: 'gt m -c' explains"
+# Same rule for gt m: the refusal happens before `git add -A`. If it staged
+# first, a retry as `gt m -m msg` would silently AMEND instead of erroring.
+_out=$(g diff --cached --name-only); _rc=0
+assert_eq "$_out" "" "exec: refused 'gt m -c -a' left the index empty"
+_out=$(g status --porcelain); _rc=0
+assert_has " M shared.txt" "exec: refused 'gt m -c -a' left the worktree change unstaged"
 
 run_exec m -c -a -m "brand new commit"
 assert_rc 0 "exec: 'gt m -c -m' commits"
@@ -486,6 +553,57 @@ g add shared.txt
 run_exec continue
 assert_rc 0 "exec: 'gt continue' finishes the restack"
 assert_has "Stack restacked" "exec: resumed to success"
+
+# ---------------------------------------------------------------------------
+group "gt sync"
+# ---------------------------------------------------------------------------
+
+# The other fixtures have no origin, so sync was previously unreachable here.
+# `gh` is absent under $BARE_PATH, which makes _gt_pr_state report NONE and keeps
+# the branch-deletion path (deliberately out of scope) out of these cases.
+fixture_origin
+run_exec sync
+assert_rc 0 "exec: 'gt sync' succeeds when trunk is already up to date"
+assert_branch lower "exec: 'gt sync' put us back on the branch we started from"
+
+# Local trunk DIVERGED from origin's (someone committed straight to main while
+# something else landed): the ff-only merge fails. Sync must warn, do the rest of
+# its job anyway, and only then report. Merely being ahead is not enough — git
+# calls that "Already up to date" and exits 0.
+fixture_origin
+g checkout -q main
+print -- REMOTE > "$TESTREPO/remote.txt"
+g add -A
+g commit -q -m "landed on origin"
+g push -q origin main
+g reset -q --hard HEAD~1
+print -- SIDE > "$TESTREPO/side.txt"
+g add -A
+g commit -q -m "straight to main"
+g checkout -q lower
+run_exec sync
+assert_rc 1 "exec: 'gt sync' reports non-zero when trunk will not fast-forward"
+assert_has "not a fast-forward" "exec: 'gt sync' explains the trunk problem"
+assert_has "restacking lower onto main" "exec: 'gt sync' still restacked the stack"
+assert_branch lower "exec: 'gt sync' still restored the original branch"
+_out=$(g log --oneline lower | head -n 20); _rc=0
+assert_has "straight to main" "exec: 'gt sync' rebased lower onto the newer trunk"
+
+# GT_EX_INCOMPLETE (5) must still restore the caller's branch: unlike a conflict,
+# the queue is fully drained and no rebase is in progress. An orphan branch
+# claiming `lower` as its parent has no gtbase AND no merge-base with it, which is
+# the skip the engine reports as incomplete.
+fixture_origin
+g checkout -q --orphan orphan
+print -- ORPHAN > "$TESTREPO/orphan.txt"
+g add -A
+g commit -q -m orphan
+g config branch.orphan.gtparent lower
+g checkout -q lower
+run_exec sync
+assert_rc 5 "exec: 'gt sync' propagates 'incomplete' from the restack"
+assert_has "partially restacked" "exec: 'gt sync' surfaces the skipped branch"
+assert_branch lower "exec: 'gt sync' restored the original branch even on rc=5"
 
 # ---------------------------------------------------------------------------
 group "interactive experience preserved on a real terminal"

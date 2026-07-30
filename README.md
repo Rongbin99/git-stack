@@ -138,6 +138,11 @@ zsh -c 'gt ls'            # works
 ~/.local/bin/gt restack   # works
 ```
 
+`install.sh` checks that `gt` really *resolves* to its new link, not just that
+`~/.local/bin` is on `PATH`. If something earlier on `PATH` wins — Graphite's own
+`gt`, say — it names that path, says it will win, tells you how to fix it, and
+exits non-zero, so a scripted install can't mistake a shadowed link for success.
+
 ### Nothing prompts without a terminal
 
 Where `gt` would have asked a human, it now refuses and says what to pass
@@ -153,6 +158,10 @@ instead, rather than hanging or guessing:
 `gt up`/`gt top` at a fork previously picked the first child **silently and
 exited 0**, which landed you on the wrong branch and called it success.
 
+A refusal changes nothing: `gt c -a` and `gt m -c -a` without `-m` bail out
+*before* `git add -A`, so your index and worktree are exactly as you left them
+and a retry with `-m` behaves the same as the first attempt would have.
+
 ### Exit codes
 
 | Code | Meaning |
@@ -165,6 +174,20 @@ exited 0**, which landed you on the wrong branch and called it success.
 | 5 | incomplete — restack ran but skipped branches with broken metadata |
 
 Diagnostics go to stderr, so `$(gt ...)` stays parseable.
+
+Two cases that used to warn and still exit 0:
+
+* `gt c -m "msg"` that ends up committing nothing still creates the branch, still
+  writes its stack metadata, and still prints the same
+  `(no commit — …)` note — but exits **1**. Passing a message says you meant to
+  commit, so no commit is a failed intent. `gt c <name>` with no `-m` is
+  unchanged and still exits **0**: that one means "branch now, commit later".
+* `gt sync` warns and **carries on** when `main` won't fast-forward onto
+  `origin/main` — it still drops merged/closed branches, still restacks, and
+  still puts you back on the branch you started from — then exits **1** so a
+  script can tell the sync was not complete. `git fetch` failing is still fatal.
+  A restack conflict (**4**) is the one case that leaves you where the conflict
+  is, for `gt continue`.
 
 ## Tests
 
