@@ -91,10 +91,40 @@ _gt_chain() {
 # restack engine (resumable across conflicts via a queue file)
 # ---------------------------------------------------------------------------
 
+_gt_dirty() {
+  [[ -n "$(git status --porcelain 2>/dev/null)" ]]
+}
+
+# Stash once per restack session so uncommitted work doesn't block rebase.
+# Marker: $git_dir/gt-restack-stash — left in place across conflicts; popped on success.
+_gt_restack_stash_save() {
+  local gd=$1
+  [[ -f "$gd/gt-restack-stash" ]] && return 0
+  _gt_dirty || return 0
+  print -- "→ stashing uncommitted changes"
+  git stash push -u -m "gt-restack-autostash" >/dev/null || {
+    print -- "⚠️  Failed to stash uncommitted changes; aborting restack."
+    return 1
+  }
+  print -n -- 1 > "$gd/gt-restack-stash"
+}
+
+_gt_restack_stash_restore() {
+  local gd=$1
+  [[ -f "$gd/gt-restack-stash" ]] || return 0
+  rm -f "$gd/gt-restack-stash"
+  print -- "→ restoring stashed changes"
+  if ! git stash pop >/dev/null; then
+    print -- "⚠️  stash pop had conflicts — resolve them, then: git stash drop"
+    return 1
+  fi
+}
+
 _gt_process_queue() {
   local gd statef D P oldbase newtip orig
   gd=$(git rev-parse --git-dir)
   statef="$gd/gt-restack-queue"
+  _gt_restack_stash_save "$gd" || return 1
   while [[ -s "$statef" ]]; do
     D=$(head -n1 "$statef")
     P=$(git config --get branch.$D.gtparent 2>/dev/null)
@@ -121,6 +151,7 @@ _gt_process_queue() {
       print -- "  restacking $D onto $P"
       if ! git rebase --onto "$P" "$oldbase" "$D"; then
         print -- "⚠️  Conflict restacking '$D'. Fix it, 'git add' the files, then run: gt continue"
+        print -- "   (your uncommitted changes stay stashed until restack finishes)"
         return 1
       fi
     else
@@ -132,6 +163,7 @@ _gt_process_queue() {
   orig=$(cat "$gd/gt-restack-orig" 2>/dev/null)
   rm -f "$statef" "$gd/gt-restack-orig"
   [[ -n "$orig" ]] && git checkout -q "$orig"
+  _gt_restack_stash_restore "$gd"
   print -- "✅ Stack restacked."
 }
 
