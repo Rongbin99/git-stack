@@ -30,6 +30,9 @@
 #   gt co [branch]                checkout (interactive picker if no arg)
 #   gt continue                   resume restack after rebase conflict
 #   gt up / gt down               navigate upstack / downstack
+#   gt squash [-m msg]            squash branch commits into one + restack
+#   gt fold [-k] [-c]             fold branch into parent (+ restack)
+#   gt move [--onto b] [--only]   rebase onto new parent (picker if omitted)
 
 # ---------------------------------------------------------------------------
 # helpers
@@ -175,6 +178,7 @@ _gt_restack_from() {
   _gt_descendants "$root" > "$statef"
   if [[ ! -s "$statef" ]]; then
     rm -f "$statef" "$gd/gt-restack-orig"
+    _gt_restack_stash_restore "$gd"
     print -- "✅ Nothing above to restack."
     return 0
   fi
@@ -381,6 +385,287 @@ _gt_modify() {
     fi
   fi
   _gt_restack_from "$cur"
+}
+
+# ---------------------------------------------------------------------------
+# squash / fold / move
+# ---------------------------------------------------------------------------
+
+_gt_squash() {
+  local msg="" msg_set=0 arg
+  while (( $# )); do
+    arg=$1
+    case "$arg" in
+      -m|--message)
+        (( $# >= 2 )) || { print -- "$arg requires a message"; return 1; }
+        msg=$2; msg_set=1; shift 2 ;;
+      -m*)
+        msg=${arg#-m}; msg_set=1; shift ;;
+      --message=*)
+        msg=${arg#--message=}; msg_set=1; shift ;;
+      -h|--help)
+        print -- "Usage: gt squash [-m message]"
+        return 0 ;;
+      *) print -- "unknown squash flag: $arg"; return 1 ;;
+    esac
+  done
+
+  local cur trunk parent base n
+  cur=$(_gt_cur)
+  trunk=$(_gt_trunk)
+  [[ "$cur" != "$trunk" ]] || { print -- "Cannot squash trunk."; return 1; }
+  parent=$(git config --get branch.$cur.gtparent 2>/dev/null)
+  [[ -n "$parent" ]] || {
+    print -- "'$cur' isn't tracked. Run: gt track"
+    return 1
+  }
+  base=$(git config --get branch.$cur.gtbase 2>/dev/null)
+  [[ -n "$base" ]] || base=$(git merge-base "$parent" "$cur" 2>/dev/null)
+  [[ -n "$base" ]] || { print -- "No base for '$cur'."; return 1; }
+
+  n=$(git rev-list --count "$base..$cur" 2>/dev/null)
+  (( n > 0 )) || { print -- "Nothing to squash on '$cur'."; return 0; }
+  if (( n == 1 )); then
+    print -- "'$cur' already has a single commit."
+    return 0
+  fi
+
+  if (( !msg_set )); then
+    msg=$(git log --reverse --format=%s "$base..$cur" | head -n1)
+  fi
+  [[ -n "$msg" ]] || { print -- "Need a commit message (-m)."; return 1; }
+
+  print -- "→ squashing $n commits on '$cur'"
+  git reset --soft "$base" || return 1
+  git commit -m "$msg" || return 1
+  git config branch.$cur.gtbase "$(git rev-parse "$parent")"
+  print -- "◉ squashed into: $msg"
+  _gt_restack_from "$cur"
+}
+
+_gt_fold() {
+  local keep=0 close=0 arg
+  while (( $# )); do
+    arg=$1
+    case "$arg" in
+      -k|--keep) keep=1 ;;
+      -c|--close) close=1 ;;
+      -h|--help)
+        print -- "Usage: gt fold [-k|--keep] [-c|--close]"
+        return 0 ;;
+      *) print -- "unknown fold flag: $arg"; return 1 ;;
+    esac
+    shift
+  done
+
+  local cur trunk parent result old_cur c
+  local -a kids
+  cur=$(_gt_cur)
+  trunk=$(_gt_trunk)
+  [[ "$cur" != "$trunk" ]] || { print -- "Cannot fold trunk."; return 1; }
+  parent=$(git config --get branch.$cur.gtparent 2>/dev/null)
+  [[ -n "$parent" ]] || {
+    print -- "'$cur' isn't tracked. Run: gt track"
+    return 1
+  }
+  _gt_branch_exists "$parent" || { print -- "Parent '$parent' is missing."; return 1; }
+
+  if ! git merge-base --is-ancestor "$parent" "$cur"; then
+    print -- "Cannot fold: '$parent' is not an ancestor of '$cur'. Run: gt restack"
+    return 1
+  fi
+
+  kids=(${(f)"$(_gt_children "$cur")"})
+  old_cur=$cur
+  result=$parent
+
+  local gd
+  gd=$(git rev-parse --git-dir)
+  _gt_restack_stash_save "$gd" || return 1
+
+  print -- "→ folding '$cur' into '$parent'"
+  for c in $kids; do
+    git config branch.$c.gtparent "$parent"
+    git config branch.$c.gtbase "$(git rev-parse "$cur")"
+  done
+
+  if (( close )) && command -v gh >/dev/null 2>&1; then
+    if gh pr view "$cur" >/dev/null 2>&1; then
+      gh pr close "$cur" >/dev/null && print -- "  closed PR for '$cur'"
+    fi
+  fi
+
+  git checkout -q "$parent" || {
+    _gt_restack_stash_restore "$gd"
+    return 1
+  }
+  if ! git merge --ff-only "$cur"; then
+    print -- "⚠️  Fast-forward fold failed. Restoring stash; try: gt restack && gt fold"
+    git checkout -q "$cur" 2>/dev/null
+    _gt_restack_stash_restore "$gd"
+    return 1
+  fi
+
+  if (( keep )); then
+    git branch -D "$cur" || {
+      _gt_restack_stash_restore "$gd"
+      return 1
+    }
+    git config --remove-section branch.$cur 2>/dev/null
+    git branch -m "$parent" "$old_cur" || return 1
+    result=$old_cur
+    for c in $kids; do
+      git config branch.$c.gtparent "$result"
+      git config branch.$c.gtbase "$(git rev-parse "$result")"
+    done
+    print -- "◉ folded into '$result' (--keep)"
+  else
+    git branch -D "$cur" || {
+      _gt_restack_stash_restore "$gd"
+      return 1
+    }
+    git config --remove-section branch.$cur 2>/dev/null
+    for c in $kids; do
+      git config branch.$c.gtbase "$(git rev-parse "$result")"
+    done
+    print -- "◉ folded '$old_cur' into '$result'"
+  fi
+
+  _gt_restack_from "$result"
+}
+
+_gt_is_upstack_of() {
+  # True if $1 is upstack of $2 (i.e. $2 is a stack ancestor of $1).
+  local node=$1 ancestor=$2 p
+  p=$(git config --get branch.$node.gtparent 2>/dev/null)
+  while [[ -n "$p" ]]; do
+    [[ "$p" == "$ancestor" ]] && return 0
+    p=$(git config --get branch.$p.gtparent 2>/dev/null)
+  done
+  return 1
+}
+
+_gt_pick_move_target() {
+  local cur=$1 trunk=$(_gt_trunk) b target
+  local -a candidates=("$trunk")
+  for b in ${(f)"$(_gt_tracked_branches)"}; do
+    [[ "$b" == "$cur" ]] && continue
+    _gt_is_upstack_of "$b" "$cur" && continue
+    candidates+=("$b")
+  done
+  (( ${#candidates} )) || {
+    print -- "No valid move targets." >&2
+    return 1
+  }
+
+  if command -v fzf >/dev/null 2>&1 && [[ -t 0 ]]; then
+    target=$(print -l -- $candidates | fzf \
+      --layout=reverse --height=~50% --no-info --no-scrollbar --cycle \
+      --pointer='❯' --prompt="? Move '$cur' onto › ")
+    [[ -n "$target" ]] || return 1
+    print -- "$target"
+    return 0
+  fi
+
+  local i=1 choice
+  print -- "Move '$cur' onto:" >&2
+  for b in $candidates; do
+    print -- "  $i) $b" >&2
+    (( i++ ))
+  done
+  print -n -- "Choose [1-$(( ${#candidates} ))]: " >&2
+  read -r choice
+  [[ "$choice" == <-> && choice -ge 1 && choice -le ${#candidates} ]] || return 1
+  print -- "$candidates[$choice]"
+}
+
+_gt_move() {
+  local onto="" only=0 arg
+  while (( $# )); do
+    arg=$1
+    case "$arg" in
+      -o|--onto)
+        (( $# >= 2 )) || { print -- "$arg requires a branch"; return 1; }
+        onto=$2; shift 2 ;;
+      --onto=*)
+        onto=${arg#--onto=}; shift ;;
+      --only) only=1; shift ;;
+      -h|--help)
+        print -- "Usage: gt move [--onto branch] [--only]"
+        return 0 ;;
+      *)
+        # bare branch name as onto (Graphite allows gt move <branch> in some versions)
+        if [[ -z "$onto" && "$arg" != -* ]]; then
+          onto=$arg; shift
+        else
+          print -- "unknown move flag: $arg"
+          return 1
+        fi ;;
+    esac
+  done
+
+  local cur trunk old_parent c
+  local -a kids
+  cur=$(_gt_cur)
+  trunk=$(_gt_trunk)
+  [[ "$cur" != "$trunk" ]] || { print -- "Cannot move trunk."; return 1; }
+  old_parent=$(git config --get branch.$cur.gtparent 2>/dev/null)
+  [[ -n "$old_parent" ]] || {
+    print -- "'$cur' isn't tracked. Run: gt track"
+    return 1
+  }
+
+  if [[ -z "$onto" ]]; then
+    onto=$(_gt_pick_move_target "$cur") || {
+      print -- "Cancelled."
+      return 1
+    }
+  fi
+
+  _gt_branch_exists "$onto" || { print -- "No such branch: '$onto'"; return 1; }
+  [[ "$onto" != "$cur" ]] || { print -- "Already on '$onto'."; return 1; }
+  if _gt_is_upstack_of "$onto" "$cur"; then
+    print -- "Refusing to move onto upstack branch '$onto' (would create a cycle)."
+    return 1
+  fi
+  if [[ "$onto" == "$old_parent" ]]; then
+    print -- "'$cur' is already on '$onto'."
+    return 0
+  fi
+
+  kids=(${(f)"$(_gt_children "$cur")"})
+  if (( only )); then
+    for c in $kids; do
+      git config branch.$c.gtparent "$old_parent"
+      # gtbase stays at tip of cur; restack onto old_parent will replay kids without cur
+    done
+    print -- "→ moving only '$cur' onto '$onto' (leaving ${#kids} descendant(s) on '$old_parent')"
+  else
+    print -- "→ moving '$cur' (and upstack) onto '$onto'"
+  fi
+
+  # Keep gtbase so restack replays only this branch's commits onto the new parent.
+  git config branch.$cur.gtparent "$onto"
+
+  local gd statef
+  local -a queue=("$cur")
+  gd=$(git rev-parse --git-dir)
+  statef="$gd/gt-restack-queue"
+  if (( !only )); then
+    local d
+    for d in ${(f)"$(_gt_descendants "$cur")"}; do
+      queue+=("$d")
+    done
+  fi
+  print -n -- "$cur" > "$gd/gt-restack-orig"
+  print -l -- $queue > "$statef"
+  print -- "→ restacking ${(j: → :)queue}"
+  _gt_process_queue || return 1
+
+  if (( only )) && (( ${#kids} )); then
+    _gt_restack_from "$old_parent" || return 1
+  fi
+  print -- "◉ moved '$cur' onto '$onto'"
 }
 
 # ---------------------------------------------------------------------------
@@ -989,6 +1274,9 @@ gt() {
     bottom|b)    _gt_bottom "$@" ;;
     trunk)       git checkout "$(_gt_trunk)" ;;
     co|checkout) _gt_checkout "$@" ;;
+    squash|sq)   _gt_squash "$@" ;;
+    fold)        _gt_fold "$@" ;;
+    move)        _gt_move "$@" ;;
     untrack)     _gt_untrack "$@" ;;
     pr)          gh pr view "${1:-$(_gt_cur)}" --web ;;
     info)        _gt_log ;;
@@ -1002,6 +1290,9 @@ gt — Graphite-lite + GitHub Stack UI (trunk=$(_gt_trunk))
   gt ss [-p] [--ai]           submit the whole stack (-p ready, --ai Claude copy)
   gt sync                     fetch trunk, drop merged/closed, restack
   gt restack [-u|-d|-o]       rebase stack onto current parents
+  gt squash [-m msg]          squash this branch into one commit + restack
+  gt fold [-k] [-c]           fold into parent (-k keep name, -c close PR)
+  gt move [--onto b] [--only] move onto another branch (picker if omitted)
   gt ls / gt log short        compact stack view
   gt log / gt ll              detailed stack / git history
   gt co [branch]              checkout branch (picker if omitted)

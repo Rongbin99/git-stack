@@ -87,6 +87,9 @@ If Graphite’s `gt` binary is still on your `PATH`, uninstall it first (`brew u
 | `gt modify` / `gt m` | `gt m` |
 | `gt submit` / `gt ss` | `gt submit` / `gt ss` |
 | `gt sync` | `gt sync` (also drops **closed** PRs) |
+| `gt squash` / `gt sq` | `gt squash` |
+| `gt fold` | `gt fold` |
+| `gt move` | `gt move` (interactive `--onto` picker) |
 | `gt checkout` / `gt co` | `gt co` |
 | `gt restack` | `gt restack` |
 | `gt up` / `gt down` | `gt up` / `gt down` |
