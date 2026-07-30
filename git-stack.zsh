@@ -546,8 +546,9 @@ _gt_is_upstack_of() {
 }
 
 _gt_pick_move_target() {
-  local cur=$1 trunk=$(_gt_trunk) b target
+  local cur=$1 trunk=$(_gt_trunk) b target name
   local -a candidates=("$trunk")
+  local -A ok
   for b in ${(f)"$(_gt_tracked_branches)"}; do
     [[ "$b" == "$cur" ]] && continue
     _gt_is_upstack_of "$b" "$cur" && continue
@@ -557,13 +558,18 @@ _gt_pick_move_target() {
     print -- "No valid move targets." >&2
     return 1
   }
+  for b in $candidates; do ok[$b]=1; done
 
   if command -v fzf >/dev/null 2>&1 && [[ -t 0 ]]; then
-    target=$(print -l -- $candidates | fzf \
+    target=$(_gt_checkout_rows | while IFS= read -r line; do
+      name=${line%%$'\t'*}
+      [[ -n "$ok[$name]" ]] && print -r -- "$line"
+    done | fzf \
       --layout=reverse --height=~50% --no-info --no-scrollbar --cycle \
+      --ansi --delimiter=$'\t' --with-nth=2.. \
       --pointer='❯' --prompt="? Move '$cur' onto › ")
     [[ -n "$target" ]] || return 1
-    print -- "$target"
+    print -- "${target%%$'\t'*}"
     return 0
   fi
 
