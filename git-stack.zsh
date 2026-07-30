@@ -13,9 +13,9 @@
 # plus GitHub's Stack UI (stack map, cascade merge). Falls back to plain
 # `gh pr create` if the extension isn't installed.
 #
-# Install:
-#   curl -fsSL https://raw.githubusercontent.com/bryanwonggy/git-stack/main/install.sh | bash
-# Or: source ~/.local/share/git-stack/git-stack.zsh
+# Install (private repo — clone, then run):
+#   gh repo clone bryanwonggy/git-stack && cd git-stack && ./install.sh
+# Or after install: source ~/.local/share/git-stack/git-stack.zsh
 # Trunk defaults to origin/HEAD or `main` (override: export GT_TRUNK=master).
 #
 # Commands:

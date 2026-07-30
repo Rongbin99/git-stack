@@ -12,17 +12,19 @@ gt co                    # interactive checkout (Graphite-style picker)
 
 ## Install
 
-**One-liner** (zsh):
+Repo is **private** (this repo was originally private), so colleagues need access first: invite them under the repo's Settings → Collaborators, or ask an org admin to transfer it into `your-org`.
+
+**From a clone (recommended):**
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/bryanwonggy/git-stack/main/install.sh | bash
+gh repo clone bryanwonggy/git-stack
+cd git-stack && ./install.sh
 ```
 
-**From a clone:**
+**One-liner** (needs a GitHub-authenticated `curl` / `gh`):
 
 ```bash
-git clone https://github.com/bryanwonggy/git-stack.git
-cd git-stack && ./install.sh
+gh api -H "Accept: application/vnd.github.raw" repos/bryanwonggy/git-stack/contents/install.sh | bash
 ```
 
 The installer will:
