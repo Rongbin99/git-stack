@@ -25,13 +25,11 @@ one implementation — never fork the dispatcher into a second copy.
 
 ```bash
 ./test/gt-test.zsh            # the whole suite; -v to see each case's output
-# (use ./install.sh from a clone)    # rebuild dist/ after changing an installable file
 ```
 
-The installable surface is `git-stack.zsh`, `install.sh`,
-`uninstall.sh` and `README.md`. Anything else a colleague needs at install time
-must be derivable from those four files — that is why the `PATH` entry is a
-symlink to `git-stack.zsh` rather than a separate `bin/gt` script.
+The installable surface is `git-stack.zsh`, `install.sh`, `uninstall.sh`, and
+`README.md`. The `PATH` entry is a symlink to `git-stack.zsh` rather than a
+separate `bin/gt` script, so there is one implementation to keep in sync.
 
 ## Sharp edges
 

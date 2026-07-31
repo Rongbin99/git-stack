@@ -25,25 +25,7 @@ git clone https://github.com/bryanwonggy/git-stack
 cd git-stack && ./install.sh
 ```
 
-### From a local checkout
-
-From a clone of this repo:
-
-```bash
-# (use ./install.sh from a clone)
-
-```
-
-Then run:
-
-```bash
-./install.sh
-```
-
-
-
 The installer will:
-
 1. Install into `~/.local/share/git-stack`
 2. Symlink `~/.local/bin/gt` → the installed `git-stack.zsh` (the executable, for scripts and agents)
 3. Add a sourced block to `~/.zshrc`
@@ -261,13 +243,12 @@ cd git-stack
 git checkout -b your-change
 # edit git-stack.zsh / install.sh / …
 ./test/gt-test.zsh           # must stay green
-# (use ./install.sh from a clone)   # if you changed installable files
 git add -A && git commit -m "describe the change"
 git push -u origin HEAD
 gh pr create --fill
 ```
 
-After merge, reinstall locally (or run gt update) so others pick up the change:
+After merge, reinstall locally (or `gt update`) so others pick up the change:
 
 ```bash
 ./install.sh
