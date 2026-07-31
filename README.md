@@ -12,7 +12,18 @@ gt co                    # interactive checkout (Graphite-style picker)
 
 ## Install
 
-Repo is **private** (this repo was originally private), so colleagues need access first: invite them under the repo's Settings → Collaborators, or ask an org admin to transfer it into `your-org`.
+### One-liner
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/bryanwonggy/git-stack/main/install.sh | bash
+```
+
+### From a clone
+
+```bash
+git clone https://github.com/bryanwonggy/git-stack
+cd git-stack && ./install.sh
+```
 
 ### From a local checkout
 
@@ -30,19 +41,6 @@ Then run:
 ```
 
 
-
-### From a clone
-
-```bash
-gh repo clone bryanwonggy/git-stack
-cd git-stack && ./install.sh
-```
-
-### Authenticated one-liner
-
-```bash
-gh api -H "Accept: application/vnd.github.raw" repos/bryanwonggy/git-stack/contents/install.sh | bash
-```
 
 The installer will:
 
@@ -80,7 +78,7 @@ gt update
 ```
 
 That fetches `git-stack.zsh` (and friends) from `bryanwonggy/git-stack`
-main via `gh`, replaces the install, and reloads it in the current shell.
+main, replaces the install, and reloads it in the current shell.
 Override the repo with `GIT_STACK_REPO=owner/name`.
 
 On interactive use, `gt` also checks about once a day and prints:
@@ -95,8 +93,7 @@ Disable with `GT_NO_UPDATE_CHECK=1`, or change the interval with
 Alternatively re-run the installer:
 
 ```bash
-gh api -H "Accept: application/vnd.github.raw" \
-  repos/bryanwonggy/git-stack/contents/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/bryanwonggy/git-stack/main/install.sh | bash
 ```
 
 ## Requirements
@@ -138,7 +135,7 @@ gt submit --ai      # current + downstack
 GT_AI_MODEL=sonnet gt ss --ai   # override default (haiku)
 ```
 
-Uses the Claude CLI you already have at work. If login fails later:
+Uses the Claude CLI. If login fails later:
 
 ```bash
 claude auth login
@@ -258,14 +255,8 @@ export GT_TRUNK=master
 
 ## Contributing
 
-`main` is protected:
-
-- No direct pushes
-- No force-pushes
-- Changes land via pull request (approvals optional)
-
 ```bash
-gh repo clone bryanwonggy/git-stack
+git clone https://github.com/bryanwonggy/git-stack
 cd git-stack
 git checkout -b your-change
 # edit git-stack.zsh / install.sh / …
@@ -276,9 +267,13 @@ git push -u origin HEAD
 gh pr create --fill
 ```
 
-After merge, reinstall locally (or run gt update) so colleagues pick up the change:
+After merge, reinstall locally (or run gt update) so others pick up the change:
 
 ```bash
 ./install.sh
 source ~/.zshrc
 ```
+
+## License
+
+MIT — see [LICENSE](LICENSE).

@@ -1,17 +1,15 @@
 #!/usr/bin/env bash
 # Install git-stack (Graphite-lite + GitHub Stack UI).
 #
-# From a clone (private repo):
-#   gh repo clone bryanwonggy/git-stack && cd git-stack && ./install.sh
+# From a clone:
+#   git clone https://github.com/bryanwonggy/git-stack && cd git-stack && ./install.sh
 #
-# Authenticated one-liner:
-#   gh api -H "Accept: application/vnd.github.raw" \
-#     repos/bryanwonggy/git-stack/contents/install.sh | bash
+# One-liner:
+#   curl -fsSL https://raw.githubusercontent.com/bryanwonggy/git-stack/main/install.sh | bash
 set -euo pipefail
 
 REPO_SLUG="${GIT_STACK_REPO:-bryanwonggy/git-stack}"
 REPO_URL="${GIT_STACK_URL:-https://github.com/${REPO_SLUG}.git}"
-# Private raw downloads need auth; prefer cloning or `gh api` (see README).
 RAW_BASE="${GIT_STACK_RAW:-https://raw.githubusercontent.com/${REPO_SLUG}/main}"
 INSTALL_DIR="${GIT_STACK_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/git-stack}"
 # Where the `gt` executable lands, for non-interactive callers (scripts, CI,
@@ -58,11 +56,14 @@ need_cmd() {
 
 download_raw() {
   local path=$1 dest=$2
+  if curl -fsSL "$RAW_BASE/$path" -o "$dest"; then
+    return 0
+  fi
   if command -v gh >/dev/null 2>&1; then
     gh api -H "Accept: application/vnd.github.raw" "repos/${REPO_SLUG}/contents/${path}" > "$dest"
-  else
-    curl -fsSL "$RAW_BASE/$path" -o "$dest"
+    return
   fi
+  return 1
 }
 
 install_files() {
@@ -73,7 +74,7 @@ install_files() {
     [[ -f "$SCRIPT_DIR/uninstall.sh" ]] && cp "$SCRIPT_DIR/uninstall.sh" "$INSTALL_DIR/uninstall.sh"
     [[ -f "$SCRIPT_DIR/README.md" ]] && cp "$SCRIPT_DIR/README.md" "$INSTALL_DIR/README.md"
   else
-    info "Downloading from $REPO_SLUG (via gh api)"
+    info "Downloading from $REPO_SLUG"
     download_raw git-stack.zsh "$INSTALL_DIR/git-stack.zsh"
     download_raw uninstall.sh "$INSTALL_DIR/uninstall.sh" 2>/dev/null || true
     download_raw README.md "$INSTALL_DIR/README.md" 2>/dev/null || true

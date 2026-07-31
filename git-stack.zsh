@@ -13,9 +13,9 @@
 # plus GitHub's Stack UI (stack map, cascade merge). Falls back to plain
 # `gh pr create` if the extension isn't installed.
 #
-# Install (private repo — clone, then run):
-#   gh repo clone bryanwonggy/git-stack && cd git-stack && ./install.sh
-# Or after install: source ~/.local/share/git-stack/git-stack.zsh
+# Install:
+#   curl -fsSL https://raw.githubusercontent.com/bryanwonggy/git-stack/main/install.sh | bash
+# Or: git clone https://github.com/bryanwonggy/git-stack && cd git-stack && ./install.sh
 # Trunk defaults to origin/HEAD or `main` (override: export GT_TRUNK=master).
 #
 # This file is BOTH a sourceable library and an executable. `~/.zshrc` sources it
@@ -1841,12 +1841,26 @@ _gt_blob_sha() {
 }
 
 _gt_remote_blob_sha() {
+  local url sha
+  url="https://api.github.com/repos/${GT_STACK_REPO}/contents/git-stack.zsh"
+  if command -v curl >/dev/null 2>&1 && command -v jq >/dev/null 2>&1; then
+    sha=$(curl -fsSL "$url" 2>/dev/null | command jq -r '.sha // empty' 2>/dev/null) || sha=
+    if [[ -n "$sha" ]]; then
+      print -r -- "$sha"
+      return 0
+    fi
+  fi
   command -v gh >/dev/null 2>&1 || return 1
   command gh api "repos/${GT_STACK_REPO}/contents/git-stack.zsh" -q .sha 2>/dev/null
 }
 
 _gt_download_raw() {
   local rel=$1 dest=$2
+  local raw="https://raw.githubusercontent.com/${GT_STACK_REPO}/main/${rel}"
+  if command -v curl >/dev/null 2>&1; then
+    command curl -fsSL "$raw" -o "$dest" 2>/dev/null && return 0
+  fi
+  command -v gh >/dev/null 2>&1 || return 1
   command gh api -H "Accept: application/vnd.github.raw" \
     "repos/${GT_STACK_REPO}/contents/${rel}" > "$dest"
 }
@@ -1856,7 +1870,7 @@ _gt_download_raw() {
 _gt_maybe_notify_update() {
   [[ -t 1 ]] || return 0
   [[ -z "${GT_NO_UPDATE_CHECK:-}" ]] || return 0
-  command -v gh >/dev/null 2>&1 || return 0
+  command -v curl >/dev/null 2>&1 || command -v gh >/dev/null 2>&1 || return 0
   command -v git >/dev/null 2>&1 || return 0
 
   local cache dir hours last now local_sha remote_sha
@@ -1887,10 +1901,10 @@ _gt_maybe_notify_update() {
 
 _gt_update() {
   local dir tmp new local_sha remote_sha
-  command -v gh >/dev/null 2>&1 || {
-    _gt_err "gh CLI required for gt update (brew install gh && gh auth login)"
+  if ! command -v curl >/dev/null 2>&1 && ! command -v gh >/dev/null 2>&1; then
+    _gt_err "curl or gh required for gt update"
     return $GT_EX_ERR
-  }
+  fi
   command -v git >/dev/null 2>&1 || {
     _gt_err "git required for gt update"
     return $GT_EX_ERR
@@ -1905,7 +1919,7 @@ _gt_update() {
   if [[ -f "$dir/git-stack.zsh" ]]; then
     local_sha=$(_gt_blob_sha "$dir/git-stack.zsh")
     remote_sha=$(_gt_remote_blob_sha) || {
-      _gt_err "Could not reach $GT_STACK_REPO — are you logged into gh with repo access?"
+      _gt_err "Could not reach $GT_STACK_REPO"
       return $GT_EX_ERR
     }
     if [[ -n "$local_sha" && "$local_sha" == "$remote_sha" ]]; then

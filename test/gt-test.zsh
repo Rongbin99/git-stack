@@ -721,9 +721,36 @@ assert_has "Cannot submit trunk" "exec: explains"
 group "gt update"
 # ---------------------------------------------------------------------------
 
-# Stub `gh api` so update never hits the network. Raw Accept → file body;
-# otherwise → JSON with the git blob sha of that body (matches `git hash-object`).
+# Stub curl + gh so update never hits the network. curl is preferred for public
+# repos; gh remains as a fallback stub for the same payload.
 typeset -g UPDATE_PAYLOAD=$WORK/update-payload.zsh
+cat > "$FAKEBIN/curl" <<'STUB'
+#!/bin/sh
+payload="${GT_UPDATE_PAYLOAD:?}"
+out=""
+url=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -o) out=$2; shift 2 ;;
+    -*) shift ;;
+    *) url=$1; shift ;;
+  esac
+done
+case "$url" in
+  *contents/git-stack.zsh*)
+    sha=$(git hash-object "$payload") || exit 1
+    body=$(printf '{"sha":"%s","name":"git-stack.zsh"}\n' "$sha")
+    if [ -n "$out" ]; then printf '%s' "$body" > "$out"; else printf '%s' "$body"; fi
+    exit 0
+    ;;
+  */git-stack.zsh)
+    if [ -n "$out" ]; then cat "$payload" > "$out"; else cat "$payload"; fi
+    exit 0
+    ;;
+  *) exit 1 ;;
+esac
+STUB
+chmod +x "$FAKEBIN/curl"
 cat > "$FAKEBIN/gh" <<'STUB'
 #!/bin/sh
 payload="${GT_UPDATE_PAYLOAD:?}"
@@ -778,11 +805,14 @@ grep -q 'gt-update-marker-' "$PREFIX/git-stack.zsh" \
   && pass "install file received the new payload" \
   || fail "install file was not updated"
 
-# Missing gh → clear error (no fakebin on PATH).
-_out=$(cd "$TESTREPO" && PATH="$BARE_PATH" \
+# Missing curl + gh → clear error. Keep /bin so `#!/usr/bin/env zsh` can find
+# zsh; omit /usr/bin so the real curl is off PATH.
+mkdir -p "$WORK/onlygit"
+ln -sf "$(command -v git)" "$WORK/onlygit/git"
+_out=$(cd "$TESTREPO" && PATH="$WORK/onlygit:/bin" \
   GIT_STACK_DIR="$PREFIX" "$BIN/gt" update 2>&1 </dev/null) && _rc=0 || _rc=$?
-assert_rc 1 "exec: gt update without gh fails"
-assert_has "gh CLI required" "exec: update names the missing dependency"
+assert_rc 1 "exec: gt update without curl/gh fails"
+assert_has "curl or gh required" "exec: update names the missing dependency"
 
 # ---------------------------------------------------------------------------
 group "uninstall cleans up only what it owns"
