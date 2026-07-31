@@ -202,6 +202,7 @@ trap cleanup EXIT INT TERM
 
 export GT_TRUNK=main   # no origin in the fixtures; be explicit anyway
 export NO_COLOR=1      # stable, comparable output across modes
+export GT_NO_UPDATE_CHECK=1  # tests never hit the network for update tips
 unset GIT_DIR GIT_WORK_TREE 2>/dev/null || true
 
 PYTHON=$(command -v python3 2>/dev/null) || PYTHON=""
@@ -299,6 +300,7 @@ fixture_new
 run_exec help
 assert_rc 0 "exec: gt help"
 assert_has "Graphite-lite" "exec: gt help prints usage"
+assert_has "gt update" "exec: help lists gt update"
 
 # The original bug: a zsh function is invisible to a non-interactive shell.
 run_zshc help
@@ -714,6 +716,73 @@ assert_rc 1 "exec: 'gt track' rejects a missing parent"
 run_exec submit
 assert_rc 1 "exec: 'gt submit' on trunk refuses"
 assert_has "Cannot submit trunk" "exec: explains"
+
+# ---------------------------------------------------------------------------
+group "gt update"
+# ---------------------------------------------------------------------------
+
+# Stub `gh api` so update never hits the network. Raw Accept → file body;
+# otherwise → JSON with the git blob sha of that body (matches `git hash-object`).
+typeset -g UPDATE_PAYLOAD=$WORK/update-payload.zsh
+cat > "$FAKEBIN/gh" <<'STUB'
+#!/bin/sh
+payload="${GT_UPDATE_PAYLOAD:?}"
+raw=0
+want_sha=0
+target=""
+for a in "$@"; do
+  case "$a" in
+    *vnd.github.raw*) raw=1 ;;
+    .sha|-q|--jq) want_sha=1 ;;
+    *contents/git-stack.zsh*) target=stack ;;
+    *contents/uninstall.sh*|*contents/README.md*) target=other ;;
+  esac
+done
+# Only git-stack.zsh is stubbed; companion files stay untouched.
+if [ "$raw" = 1 ]; then
+  [ "$target" = stack ] || exit 1
+  cat "$payload"
+  exit 0
+fi
+[ "$target" = stack ] || exit 1
+sha=$(git hash-object "$payload") || exit 1
+if [ "$want_sha" = 1 ]; then
+  printf '%s\n' "$sha"
+else
+  printf '{"sha":"%s","name":"git-stack.zsh"}\n' "$sha"
+fi
+STUB
+chmod +x "$FAKEBIN/gh"
+
+# Already up to date: remote sha == installed file.
+cp "$PREFIX/git-stack.zsh" "$UPDATE_PAYLOAD"
+_out=$(cd "$TESTREPO" && PATH="$FAKEBIN:$BARE_PATH" \
+  GIT_STACK_DIR="$PREFIX" GIT_STACK_REPO=test/git-stack \
+  GT_UPDATE_PAYLOAD="$UPDATE_PAYLOAD" \
+  XDG_CACHE_HOME="$WORK/cache" \
+  "$BIN/gt" update 2>&1 </dev/null) && _rc=0 || _rc=$?
+assert_rc 0 "exec: gt update when already current"
+assert_has "Already up to date" "exec: update says already current"
+
+# Newer remote: payload is the installed script plus a unique marker.
+cp "$PREFIX/git-stack.zsh" "$UPDATE_PAYLOAD"
+print -- "# gt-update-marker-$RANDOM" >> "$UPDATE_PAYLOAD"
+_out=$(cd "$TESTREPO" && PATH="$FAKEBIN:$BARE_PATH" \
+  GIT_STACK_DIR="$PREFIX" GIT_STACK_REPO=test/git-stack \
+  GT_UPDATE_PAYLOAD="$UPDATE_PAYLOAD" \
+  XDG_CACHE_HOME="$WORK/cache" \
+  "$BIN/gt" update 2>&1 </dev/null) && _rc=0 || _rc=$?
+assert_rc 0 "exec: gt update replaces an outdated install"
+assert_has "Updated $PREFIX/git-stack.zsh" "exec: update reports the install path"
+grep -q 'gt-update-marker-' "$PREFIX/git-stack.zsh" \
+  && pass "install file received the new payload" \
+  || fail "install file was not updated"
+
+# Missing gh → clear error (no fakebin on PATH).
+_out=$(cd "$TESTREPO" && PATH="$BARE_PATH" \
+  GIT_STACK_DIR="$PREFIX" "$BIN/gt" update 2>&1 </dev/null) && _rc=0 || _rc=$?
+assert_rc 1 "exec: gt update without gh fails"
+assert_has "gh CLI required" "exec: update names the missing dependency"
 
 # ---------------------------------------------------------------------------
 group "uninstall cleans up only what it owns"

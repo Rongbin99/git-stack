@@ -279,6 +279,7 @@ main() {
   bold "Done"
   info "Reload your shell:  source $ZSHRC"
   info "Then try:           gt help"
+  info "Update later:       gt update"
   info "Submit with AI:     gt ss --ai"
   info "For scripts/agents: $BIN_DIR/gt help  (no shell setup needed)"
   info "Uninstall:          $INSTALL_DIR/uninstall.sh"

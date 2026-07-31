@@ -70,6 +70,35 @@ tells you.
 ~/.local/share/git-stack/uninstall.sh
 ```
 
+## Update
+
+Friends don't get new commits automatically — the install is a local copy. To
+pull the latest from GitHub:
+
+```bash
+gt update
+```
+
+That fetches `git-stack.zsh` (and friends) from `bryanwonggy/git-stack`
+main via `gh`, replaces the install, and reloads it in the current shell.
+Override the repo with `GIT_STACK_REPO=owner/name`.
+
+On interactive use, `gt` also checks about once a day and prints:
+
+```
+⬆ git-stack update available — run: gt update
+```
+
+Disable with `GT_NO_UPDATE_CHECK=1`, or change the interval with
+`GT_UPDATE_CHECK_HOURS=6`.
+
+Alternatively re-run the installer:
+
+```bash
+gh api -H "Accept: application/vnd.github.raw" \
+  repos/bryanwonggy/git-stack/contents/install.sh | bash
+```
+
 ## Requirements
 
 | Tool | Required | Notes |

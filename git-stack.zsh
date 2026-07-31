@@ -53,6 +53,7 @@
 #   gt squash [-m msg]            squash branch commits into one + restack
 #   gt fold [-k] [-c]             fold branch into parent (+ restack)
 #   gt move [--onto b] [--only]   rebase onto new parent (picker if omitted)
+#   gt update                     pull the latest git-stack from GitHub
 
 # ---------------------------------------------------------------------------
 # helpers
@@ -66,6 +67,9 @@ typeset -g GT_EX_NEEDS_INPUT=2
 typeset -g GT_EX_AMBIGUOUS=3
 typeset -g GT_EX_CONFLICT=4
 typeset -g GT_EX_INCOMPLETE=5
+
+# Where updates are fetched from. Override with GIT_STACK_REPO=owner/name.
+typeset -g GT_STACK_REPO="${GIT_STACK_REPO:-bryanwonggy/git-stack}"
 
 # Errors go to stderr: several helpers below are read via $(...), where anything
 # on stdout would be parsed as a branch name. Bright red (91) matches Graphite.
@@ -1811,11 +1815,151 @@ _gt_checkout() {
 }
 
 # ---------------------------------------------------------------------------
+# self-update
+# ---------------------------------------------------------------------------
+
+_gt_install_dir() {
+  if [[ -n "${GIT_STACK_DIR:-}" ]]; then
+    print -r -- "$GIT_STACK_DIR"
+    return 0
+  fi
+  local default="${XDG_DATA_HOME:-$HOME/.local/share}/git-stack"
+  if [[ -f "$default/git-stack.zsh" ]]; then
+    print -r -- "$default"
+    return 0
+  fi
+  # Dev checkout / source-in-place: directory of this file.
+  print -r -- "${${(%):-%x}:A:h}"
+}
+
+_gt_cache_dir() {
+  print -r -- "${XDG_CACHE_HOME:-$HOME/.cache}/git-stack"
+}
+
+_gt_blob_sha() {
+  git hash-object "$1" 2>/dev/null
+}
+
+_gt_remote_blob_sha() {
+  command -v gh >/dev/null 2>&1 || return 1
+  command gh api "repos/${GT_STACK_REPO}/contents/git-stack.zsh" -q .sha 2>/dev/null
+}
+
+_gt_download_raw() {
+  local rel=$1 dest=$2
+  command gh api -H "Accept: application/vnd.github.raw" \
+    "repos/${GT_STACK_REPO}/contents/${rel}" > "$dest"
+}
+
+# Quiet, at-most-daily tip when GitHub main is ahead of the installed copy.
+# Skip for non-TTY, offline, or GT_NO_UPDATE_CHECK=1.
+_gt_maybe_notify_update() {
+  [[ -t 1 ]] || return 0
+  [[ -z "${GT_NO_UPDATE_CHECK:-}" ]] || return 0
+  command -v gh >/dev/null 2>&1 || return 0
+  command -v git >/dev/null 2>&1 || return 0
+
+  local cache dir hours last now local_sha remote_sha
+  dir=$(_gt_install_dir)
+  [[ -f "$dir/git-stack.zsh" ]] || return 0
+  cache="$(_gt_cache_dir)/update-check"
+  hours=${GT_UPDATE_CHECK_HOURS:-24}
+  now=$EPOCHSECONDS
+  last=0
+  [[ -f "$cache" ]] && last=$(head -n1 "$cache" 2>/dev/null)
+  [[ "$last" == <-> ]] || last=0
+  (( now - last < hours * 3600 )) && return 0
+
+  mkdir -p "${cache:h}" 2>/dev/null || return 0
+  print -r -- "$now" > "$cache" 2>/dev/null || return 0
+
+  local_sha=$(_gt_blob_sha "$dir/git-stack.zsh") || return 0
+  remote_sha=$(_gt_remote_blob_sha) || return 0
+  [[ -n "$local_sha" && -n "$remote_sha" ]] || return 0
+  [[ "$local_sha" == "$remote_sha" ]] && return 0
+
+  if [[ -z "$NO_COLOR" && "$TERM" != dumb ]]; then
+    print -- $'\e[36m⬆ git-stack update available — run: gt update\e[39m'
+  else
+    print -- "⬆ git-stack update available — run: gt update"
+  fi
+}
+
+_gt_update() {
+  local dir tmp new local_sha remote_sha
+  command -v gh >/dev/null 2>&1 || {
+    _gt_err "gh CLI required for gt update (brew install gh && gh auth login)"
+    return $GT_EX_ERR
+  }
+  command -v git >/dev/null 2>&1 || {
+    _gt_err "git required for gt update"
+    return $GT_EX_ERR
+  }
+
+  dir=$(_gt_install_dir)
+  mkdir -p "$dir" || {
+    _gt_err "Cannot create install dir: $dir"
+    return $GT_EX_ERR
+  }
+
+  if [[ -f "$dir/git-stack.zsh" ]]; then
+    local_sha=$(_gt_blob_sha "$dir/git-stack.zsh")
+    remote_sha=$(_gt_remote_blob_sha) || {
+      _gt_err "Could not reach $GT_STACK_REPO — are you logged into gh with repo access?"
+      return $GT_EX_ERR
+    }
+    if [[ -n "$local_sha" && "$local_sha" == "$remote_sha" ]]; then
+      print -- "Already up to date ($dir)."
+      return $GT_EX_OK
+    fi
+  fi
+
+  print -- "⬆ Updating git-stack from $GT_STACK_REPO…"
+  tmp=$(mktemp -d) || return $GT_EX_ERR
+  if ! _gt_download_raw git-stack.zsh "$tmp/git-stack.zsh"; then
+    rm -rf "$tmp"
+    _gt_err "Failed to download git-stack.zsh"
+    return $GT_EX_ERR
+  fi
+  if ! grep -q 'git-stack.zsh' "$tmp/git-stack.zsh" 2>/dev/null; then
+    rm -rf "$tmp"
+    _gt_err "Downloaded file doesn't look like git-stack; aborting"
+    return $GT_EX_ERR
+  fi
+  if ! zsh -n "$tmp/git-stack.zsh" 2>/dev/null; then
+    rm -rf "$tmp"
+    _gt_err "Downloaded git-stack.zsh failed syntax check; aborting"
+    return $GT_EX_ERR
+  fi
+
+  cp "$tmp/git-stack.zsh" "$dir/git-stack.zsh"
+  chmod +x "$dir/git-stack.zsh" 2>/dev/null || true
+  _gt_download_raw uninstall.sh "$tmp/uninstall.sh" 2>/dev/null \
+    && cp "$tmp/uninstall.sh" "$dir/uninstall.sh" \
+    && chmod +x "$dir/uninstall.sh" 2>/dev/null || true
+  _gt_download_raw README.md "$tmp/README.md" 2>/dev/null \
+    && cp "$tmp/README.md" "$dir/README.md" || true
+  rm -rf "$tmp"
+
+  # Reset the daily check so a successful update doesn't immediately re-nag.
+  mkdir -p "$(_gt_cache_dir)" 2>/dev/null
+  print -r -- "$EPOCHSECONDS" > "$(_gt_cache_dir)/update-check" 2>/dev/null || true
+
+  print -- "Updated $dir/git-stack.zsh"
+  # Refresh definitions in this process (covers interactive shells that sourced us).
+  # shellcheck disable=SC1090
+  source "$dir/git-stack.zsh"
+  print -- "Reloaded. New shells pick it up automatically."
+  return $GT_EX_OK
+}
+
+# ---------------------------------------------------------------------------
 # dispatcher
 # ---------------------------------------------------------------------------
 
 gt() {
   local cmd=$1; shift 2>/dev/null
+  local rc
   _gt_invalidate_graph
   _GT_RESTACK_SOFT=0
   _GT_RESTACK_CONFLICTS=()
@@ -1842,6 +1986,7 @@ gt() {
     fold)        _gt_fold "$@" ;;
     move)        _gt_move "$@" ;;
     untrack)     _gt_untrack "$@" ;;
+    update)      _gt_update "$@" ;;
     pr)          gh pr view "${1:-$(_gt_cur)}" --web ;;
     info)        _gt_log ;;
     ""|help|-h|--help)
@@ -1863,6 +2008,7 @@ gt — Graphite-lite + GitHub Stack UI (trunk=$(_gt_trunk))
   gt track [parent]           adopt current branch into stack
   gt track <branch> <parent>  adopt a specific branch
   gt untrack [branch]         remove from stack metadata
+  gt update                   pull the latest git-stack from GitHub
   gt u / d [steps]            navigate upstack / downstack
   gt t / b / trunk            checkout stack top / bottom / trunk
   gt pr                       open current PR in GitHub
@@ -1876,6 +2022,13 @@ EOF
       ;;
     *) git "$cmd" "$@" ;;
   esac
+  rc=$?
+  # Tip after successful interactive commands (not during update/help themselves).
+  case "$cmd" in
+    update|""|help|-h|--help) ;;
+    *) (( rc == 0 )) && _gt_maybe_notify_update ;;
+  esac
+  return $rc
 }
 
 # ---------------------------------------------------------------------------
