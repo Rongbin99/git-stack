@@ -572,7 +572,7 @@ print -- LOWER2 > "$TESTREPO/lower-only.txt"
 g add -A
 run_exec m
 assert_rc 0 "exec: amending lower restacks upper"
-assert_has "restacking upper onto lower" "exec: restack ran for upper"
+assert_has "Restacked upper on lower" "exec: restack ran for upper"
 assert_has "Stack restacked" "exec: success banner"
 
 run_exec restack
@@ -640,7 +640,7 @@ g checkout -q lower
 run_exec sync
 assert_rc 1 "exec: 'gt sync' reports non-zero when trunk will not fast-forward"
 assert_has "not a fast-forward" "exec: 'gt sync' explains the trunk problem"
-assert_has "restacking lower onto main" "exec: 'gt sync' still restacked the stack"
+assert_has "Restacked lower on main" "exec: 'gt sync' still restacked the stack"
 assert_branch lower "exec: 'gt sync' still restored the original branch"
 _out=$(g log --oneline lower | head -n 20); _rc=0
 assert_has "straight to main" "exec: 'gt sync' rebased lower onto the newer trunk"
@@ -673,8 +673,8 @@ if [[ -n "$PYTHON" ]]; then
   g add -A
   run_pty "" m
   assert_rc 0 "pty: 'gt m' amend-and-restack succeeds on a tty"
-  assert_has "restacking upper onto lower" "pty: restack still reported"
-  assert_has "Stack restacked" "pty: success banner unchanged"
+assert_has "Restacked upper on lower" "pty: restack still reported"
+assert_has "Stack restacked" "pty: success banner unchanged"
   assert_branch lower "pty: 'gt m' returned to the starting branch"
 
   # Colour is emitted when stdout is a terminal (and only then).

@@ -68,8 +68,16 @@ typeset -g GT_EX_CONFLICT=4
 typeset -g GT_EX_INCOMPLETE=5
 
 # Errors go to stderr: several helpers below are read via $(...), where anything
-# on stdout would be parsed as a branch name.
-_gt_err() { print -u2 -- "$@"; }
+# on stdout would be parsed as a branch name. Bright red (91) matches Graphite.
+_gt_err() {
+  local msg="$*"
+  if [[ -t 2 && -z "$NO_COLOR" && "$TERM" != dumb ]]; then
+    print -u2 -n -- $'\e[91m'"$msg"$'\e[0m'
+    print -u2
+  else
+    print -u2 -- "$msg"
+  fi
+}
 
 # Can we prompt a human? stdin is what fzf, `read`, and git's editor all need.
 _gt_have_tty() { [[ -t 0 ]] }
@@ -85,11 +93,67 @@ _gt_trunk() {
 _gt_branches() { git for-each-ref --format='%(refname:short)' refs/heads; }
 _gt_cur()      { git rev-parse --abbrev-ref HEAD; }
 
+# Run a command with stdout/stderr silenced. On failure, print a short snippet
+# of what git/gh actually said so the user isn't flying blind.
+_gt_quiet() {
+  local out rc
+  out=$("$@" 2>&1)
+  rc=$?
+  if (( rc != 0 )) && [[ -n "$out" ]]; then
+    print -r -- "$out" | tail -n 8 >&2
+  fi
+  return $rc
+}
+
+# Parent/children graph cached for the duration of a gt command. Loading once
+# via get-regexp avoids the O(branches × nodes) git-config forks that made
+# `gt co` / `gt ls` feel sluggish with leftover local branches around.
+typeset -gA _GT_PARENT
+typeset -gA _GT_CHILDREN
+typeset -gi _GT_GRAPH_LOADED=0
+# When set, restack continues past conflicts (Graphite sync behavior) and
+# collects failing branch names in _GT_RESTACK_CONFLICTS.
+typeset -gi _GT_RESTACK_SOFT=0
+typeset -ga _GT_RESTACK_CONFLICTS
+typeset -gi _GT_RESTACK_DID=0
+
+_gt_invalidate_graph() {
+  _GT_PARENT=()
+  _GT_CHILDREN=()
+  _GT_GRAPH_LOADED=0
+}
+
+_gt_load_graph() {
+  ((_GT_GRAPH_LOADED)) && return 0
+  local line key br parent
+  _GT_PARENT=()
+  _GT_CHILDREN=()
+  while IFS= read -r line; do
+    [[ -n "$line" ]] || continue
+    key=${line%% *}
+    parent=${line#* }
+    br=${key#branch.}
+    br=${br%.gtparent}
+    [[ -n "$br" && -n "$parent" ]] || continue
+    _GT_PARENT[$br]=$parent
+    if [[ -n "$_GT_CHILDREN[$parent]" ]]; then
+      _GT_CHILDREN[$parent]+=$'\n'"$br"
+    else
+      _GT_CHILDREN[$parent]=$br
+    fi
+  done < <(git config --get-regexp '^branch\..*\.gtparent$' 2>/dev/null)
+  _GT_GRAPH_LOADED=1
+}
+
+_gt_parent_of() {
+  _gt_load_graph
+  print -r -- "$_GT_PARENT[$1]"
+}
+
 _gt_children() {
-  local p=$1 b
-  for b in ${(f)"$(_gt_branches)"}; do
-    [[ "$(git config --get branch.$b.gtparent 2>/dev/null)" == "$p" ]] && print -- "$b"
-  done
+  _gt_load_graph
+  local p=$1
+  [[ -n "$_GT_CHILDREN[$p]" ]] && print -l -- ${(f)_GT_CHILDREN[$p]}
 }
 
 _gt_in_list() { local x=$1; shift; local i; for i in "$@"; do [[ "$i" == "$x" ]] && return 0; done; return 1; }
@@ -119,7 +183,7 @@ _gt_downstack_chain() {
   b=$cur
   while [[ -n "$b" && "$b" != "$trunk" ]]; do
     chain=("$b" $chain)
-    b=$(git config --get branch.$b.gtparent 2>/dev/null)
+    b=$(_gt_parent_of "$b")
   done
   (( ${#chain} )) && print -l -- $chain
   return 0
@@ -148,9 +212,8 @@ _gt_restack_stash_save() {
   local gd=$1
   [[ -f "$gd/gt-restack-stash" ]] && return 0
   _gt_dirty || return 0
-  print -- "→ stashing uncommitted changes"
-  git stash push -u -m "gt-restack-autostash" >/dev/null || {
-    print -- "⚠️  Failed to stash uncommitted changes; aborting restack."
+  _gt_quiet git stash push -u -m "gt-restack-autostash" || {
+    print -- "Failed to stash uncommitted changes; aborting restack."
     return 1
   }
   print -n -- 1 > "$gd/gt-restack-stash"
@@ -160,15 +223,15 @@ _gt_restack_stash_restore() {
   local gd=$1
   [[ -f "$gd/gt-restack-stash" ]] || return 0
   rm -f "$gd/gt-restack-stash"
-  print -- "→ restoring stashed changes"
-  if ! git stash pop >/dev/null; then
-    print -- "⚠️  stash pop had conflicts — resolve them, then: git stash drop"
+  if ! _gt_quiet git stash pop; then
+    print -- "stash pop had conflicts — resolve them, then: git stash drop"
     return 1
   fi
 }
 
 _gt_process_queue() {
   local gd statef D P oldbase newtip orig skipped=0
+  local -a skip_descendants=()
   gd=$(git rev-parse --git-dir)
   statef="$gd/gt-restack-queue"
   _gt_restack_stash_save "$gd" || return 1
@@ -179,16 +242,20 @@ _gt_process_queue() {
       tail -n +2 "$statef" > "$statef.tmp" && mv "$statef.tmp" "$statef"
       continue
     fi
+    if (( ${#skip_descendants} )) && _gt_in_list "$D" $skip_descendants; then
+      tail -n +2 "$statef" > "$statef.tmp" && mv "$statef.tmp" "$statef"
+      continue
+    fi
     P=$(git config --get branch.$D.gtparent 2>/dev/null)
     oldbase=$(git config --get branch.$D.gtbase 2>/dev/null)
     if [[ -z "$P" ]]; then
-      print -- "⚠️  '$D' has no parent — skipping. Fix with: gt track"
+      print -- "'$D' has no parent — skipping. Fix with: gt track"
       skipped=1
       tail -n +2 "$statef" > "$statef.tmp" && mv "$statef.tmp" "$statef"
       continue
     fi
     newtip=$(git rev-parse "$P" 2>/dev/null) || {
-      print -- "⚠️  parent '$P' of '$D' is missing — skipping."
+      print -- "parent '$P' of '$D' is missing — skipping."
       skipped=1
       tail -n +2 "$statef" > "$statef.tmp" && mv "$statef.tmp" "$statef"
       continue
@@ -196,36 +263,61 @@ _gt_process_queue() {
     if [[ -z "$oldbase" ]]; then
       oldbase=$(git merge-base "$P" "$D" 2>/dev/null)
       if [[ -z "$oldbase" ]]; then
-        print -- "⚠️  '$D' has no gtbase and no merge-base with '$P' — skipping."
+        print -- "'$D' has no gtbase and no merge-base with '$P' — skipping."
         skipped=1
         tail -n +2 "$statef" > "$statef.tmp" && mv "$statef.tmp" "$statef"
         continue
       fi
     fi
     if [[ "$oldbase" != "$newtip" ]]; then
-      print -- "  restacking $D onto $P"
-      if ! git rebase --onto "$P" "$oldbase" "$D"; then
-        print -- "⚠️  Conflict restacking '$D'. Fix it, 'git add' the files, then run: gt continue"
-        print -- "   (your uncommitted changes stay stashed until restack finishes)"
+      if git rebase --onto "$P" "$oldbase" "$D" >/dev/null 2>&1; then
+        _gt_restacked_message "$D" "$P"
+        _GT_RESTACK_DID=1
+      else
+        if ((_GT_RESTACK_SOFT)); then
+          git rebase --abort >/dev/null 2>&1
+          _GT_RESTACK_CONFLICTS+=("$D")
+          local d
+          for d in ${(f)"$(_gt_descendants "$D")"}; do
+            skip_descendants+=("$d")
+          done
+          # Drop this branch from the queue; leave gtbase so a later
+          # `gt restack` on it still has the correct fork point.
+          tail -n +2 "$statef" > "$statef.tmp" && mv "$statef.tmp" "$statef"
+          continue
+        fi
+        # Leave D at the head of the queue and the rebase in progress.
+        print -- "Conflict restacking '$D'. Fix conflicts, git add, then: gt continue"
         return $GT_EX_CONFLICT
       fi
-    else
-      print -- "  $D already based on $P"
     fi
     git config branch.$D.gtbase "$newtip"
     tail -n +2 "$statef" > "$statef.tmp" && mv "$statef.tmp" "$statef"
   done
   orig=$(cat "$gd/gt-restack-orig" 2>/dev/null)
   rm -f "$statef" "$gd/gt-restack-orig"
-  [[ -n "$orig" ]] && git checkout -q "$orig"
+  [[ -n "$orig" ]] && git checkout -q "$orig" 2>/dev/null
   _gt_restack_stash_restore "$gd"
+  if ((_GT_RESTACK_SOFT)); then
+    if (( ${#_GT_RESTACK_CONFLICTS} )); then
+      print -- "All branches restacked cleanly, except for:"
+      local c
+      for c in $_GT_RESTACK_CONFLICTS; do
+        print -- "▸ $c"
+      done
+      print -- "You can fix these conflicts with gt restack."
+      return $GT_EX_ERR
+    fi
+  fi
   # A skipped branch means the stack is NOT fully restacked; saying "✅" and
   # exiting 0 would hide that from any caller that branches on exit status.
   if (( skipped )); then
     print -- "⚠️  Stack partially restacked — some branches were skipped (see above)."
     return $GT_EX_INCOMPLETE
   fi
-  print -- "✅ Stack restacked."
+  if ! ((_GT_RESTACK_SOFT)); then
+    print -- "✅ Stack restacked."
+  fi
   return $GT_EX_OK
 }
 
@@ -238,8 +330,12 @@ _gt_restack_from() {
   if [[ ! -s "$statef" ]]; then
     rm -f "$statef" "$gd/gt-restack-orig"
     _gt_restack_stash_restore "$gd"
-    print -- "✅ Nothing above to restack."
-    return 0
+    # Soft sync stays quiet when a trunk has nothing above; explicit restack/modify
+    # still tell the caller the stack was already current.
+    if ! ((_GT_RESTACK_SOFT)); then
+      print -- "✅ Nothing above to restack."
+    fi
+    return $GT_EX_OK
   fi
   _gt_process_queue
 }
@@ -294,7 +390,7 @@ _gt_restack() {
       ;;
   esac
 
-  (( ${#queue} )) || { print -- "✅ Nothing to restack."; return 0; }
+  (( ${#queue} )) || return 0
 
   local gd statef b
   gd=$(git rev-parse --git-dir)
@@ -304,7 +400,9 @@ _gt_restack() {
   for b in $queue; do
     print -- "$b" >> "$statef"
   done
-  print -- "→ restacking ${(j: → :)queue}"
+  _GT_RESTACK_DID=0
+  _GT_RESTACK_SOFT=0
+  _GT_RESTACK_CONFLICTS=()
   _gt_process_queue
 }
 
@@ -312,17 +410,19 @@ _gt_continue() {
   local gd statef D newtip
   gd=$(git rev-parse --git-dir)
   if [[ -d "$gd/rebase-merge" || -d "$gd/rebase-apply" ]]; then
-    GIT_EDITOR=true git rebase --continue || {
+    if ! GIT_EDITOR=true git rebase --continue >/dev/null 2>&1; then
       print -- "Still conflicts — resolve, git add, then: gt continue"
       return $GT_EX_CONFLICT
-    }
+    fi
   fi
   statef="$gd/gt-restack-queue"
   if [[ -s "$statef" ]]; then
     D=$(head -n1 "$statef")
     newtip=$(git rev-parse "$(git config --get branch.$D.gtparent 2>/dev/null)" 2>/dev/null)
     [[ -n "$newtip" ]] && git config branch.$D.gtbase "$newtip"
+    _gt_restacked_message "$D" "$(git config --get branch.$D.gtparent)"
     tail -n +2 "$statef" > "$statef.tmp" && mv "$statef.tmp" "$statef"
+    _GT_RESTACK_DID=1
     _gt_process_queue
   else
     _gt_err "Nothing to continue."
@@ -432,10 +532,10 @@ _gt_create() {
     name="$(date +%m-%d)-$name"
   fi
 
-  git checkout -b "$name" || return $GT_EX_ERR
+  git checkout -q -b "$name" || return $GT_EX_ERR
   local wanted_commit=0
   if (( _gt_msg_set )); then
-    if ! git commit -m "$_gt_msg"; then
+    if ! git commit -q -m "$_gt_msg"; then
       print -- "(no commit — branch '$name' created empty; add changes and 'gt m' later)"
       # Passing -m states an intent to commit, so producing no commit failed that
       # intent and must not report success. The branch and its metadata are still
@@ -449,6 +549,7 @@ _gt_create() {
   fi
   git config branch.$name.gtparent "$parent" || return $GT_EX_ERR
   git config branch.$name.gtbase "$(git rev-parse "$parent")" || return $GT_EX_ERR
+  _gt_invalidate_graph
   print -- "◉ created '$name' on top of '$parent'"
   (( wanted_commit )) && return $GT_EX_ERR
   return $GT_EX_OK
@@ -541,11 +642,11 @@ _gt_squash() {
   fi
   [[ -n "$msg" ]] || { print -- "Need a commit message (-m)."; return 1; }
 
-  print -- "→ squashing $n commits on '$cur'"
+  print -- "Squashing $n commits on '$cur'."
   git reset --soft "$base" || return 1
-  git commit -m "$msg" || return 1
+  git commit -q -m "$msg" || return 1
   git config branch.$cur.gtbase "$(git rev-parse "$parent")"
-  print -- "◉ squashed into: $msg"
+  print -- "Squashed $cur into 1 commit."
   _gt_restack_from "$cur"
 }
 
@@ -589,15 +690,16 @@ _gt_fold() {
   gd=$(git rev-parse --git-dir)
   _gt_restack_stash_save "$gd" || return 1
 
-  print -- "→ folding '$cur' into '$parent'"
+  print -- "Folding '$cur' into '$parent'."
   for c in $kids; do
     git config branch.$c.gtparent "$parent"
     git config branch.$c.gtbase "$(git rev-parse "$cur")"
   done
+  _gt_invalidate_graph
 
   if (( close )) && command -v gh >/dev/null 2>&1; then
     if gh pr view "$cur" >/dev/null 2>&1; then
-      gh pr close "$cur" >/dev/null && print -- "  closed PR for '$cur'"
+      gh pr close "$cur" >/dev/null 2>&1 && print -- "Closed PR for '$cur'."
     fi
   fi
 
@@ -605,15 +707,15 @@ _gt_fold() {
     _gt_restack_stash_restore "$gd"
     return 1
   }
-  if ! git merge --ff-only "$cur"; then
-    print -- "⚠️  Fast-forward fold failed. Restoring stash; try: gt restack && gt fold"
+  if ! git merge --ff-only "$cur" >/dev/null 2>&1; then
+    print -- "Fast-forward fold failed. Restoring stash; try: gt restack && gt fold"
     git checkout -q "$cur" 2>/dev/null
     _gt_restack_stash_restore "$gd"
     return 1
   fi
 
   if (( keep )); then
-    git branch -D "$cur" || {
+    git branch -D "$cur" >/dev/null 2>&1 || {
       _gt_restack_stash_restore "$gd"
       return 1
     }
@@ -624,9 +726,10 @@ _gt_fold() {
       git config branch.$c.gtparent "$result"
       git config branch.$c.gtbase "$(git rev-parse "$result")"
     done
-    print -- "◉ folded into '$result' (--keep)"
+    _gt_invalidate_graph
+    print -- "Folded into '$result' (--keep)."
   else
-    git branch -D "$cur" || {
+    git branch -D "$cur" >/dev/null 2>&1 || {
       _gt_restack_stash_restore "$gd"
       return 1
     }
@@ -634,7 +737,8 @@ _gt_fold() {
     for c in $kids; do
       git config branch.$c.gtbase "$(git rev-parse "$result")"
     done
-    print -- "◉ folded '$old_cur' into '$result'"
+    _gt_invalidate_graph
+    print -- "Folded '$old_cur' into '$result'."
   fi
 
   _gt_restack_from "$result"
@@ -643,10 +747,10 @@ _gt_fold() {
 _gt_is_upstack_of() {
   # True if $1 is upstack of $2 (i.e. $2 is a stack ancestor of $1).
   local node=$1 ancestor=$2 p
-  p=$(git config --get branch.$node.gtparent 2>/dev/null)
+  p=$(_gt_parent_of "$node")
   while [[ -n "$p" ]]; do
     [[ "$p" == "$ancestor" ]] && return 0
-    p=$(git config --get branch.$p.gtparent 2>/dev/null)
+    p=$(_gt_parent_of "$p")
   done
   return 1
 }
@@ -751,13 +855,11 @@ _gt_move() {
       git config branch.$c.gtparent "$old_parent"
       # gtbase stays at tip of cur; restack onto old_parent will replay kids without cur
     done
-    print -- "→ moving only '$cur' onto '$onto' (leaving ${#kids} descendant(s) on '$old_parent')"
-  else
-    print -- "→ moving '$cur' (and upstack) onto '$onto'"
   fi
 
   # Keep gtbase so restack replays only this branch's commits onto the new parent.
   git config branch.$cur.gtparent "$onto"
+  _gt_invalidate_graph
 
   local gd statef
   local -a queue=("$cur")
@@ -771,13 +873,15 @@ _gt_move() {
   fi
   print -n -- "$cur" > "$gd/gt-restack-orig"
   print -l -- $queue > "$statef"
-  print -- "→ restacking ${(j: → :)queue}"
+  _GT_RESTACK_DID=0
+  _GT_RESTACK_SOFT=0
+  _GT_RESTACK_CONFLICTS=()
   _gt_process_queue || return 1
 
   if (( only )) && (( ${#kids} )); then
     _gt_restack_from "$old_parent" || return 1
   fi
-  print -- "◉ moved '$cur' onto '$onto'"
+  print -- "Moved '$cur' onto '$onto'."
 }
 
 # ---------------------------------------------------------------------------
@@ -885,12 +989,12 @@ _gt_ai_fill_prs() {
       failed=1
       continue
     fi
-    print -- "→ AI writing PR copy for $br"
+    print -- "Writing PR copy for $br..."
     _gt_ai_pr_copy "$br" || { failed=1; continue; }
-    if gh pr edit "$br" --title "$_gt_ai_title" --body "$_gt_ai_body" >/dev/null; then
-      print -- "   ✓ $_gt_ai_title"
+    if gh pr edit "$br" --title "$_gt_ai_title" --body "$_gt_ai_body" >/dev/null 2>&1; then
+      print -- "  $_gt_ai_title"
     else
-      print -- "   failed to update PR for $br"
+      print -- "  failed to update PR for $br"
       failed=1
     fi
   done
@@ -979,7 +1083,7 @@ _gt_repair_stack_drift() {
   extras=(${(f)"$(print -r -- "$link_out" | grep -o 'would remove #[0-9][0-9]*' | grep -o '[0-9][0-9]*')"})
   stack_num=$(_gt_resolve_stack_number "$link_out" $chain)
 
-  print -- "⚠️  GitHub's stack contains PR(s) that aren't in your local stack:"
+  print -- "GitHub's stack contains PR(s) that aren't in your local stack:"
   for n in $extras; do
     info=$(gh pr view "$n" --json state,headRefName -q '.state + "  " + .headRefName' 2>/dev/null)
     print -- "     #$n  ${info:-unknown}"
@@ -988,32 +1092,68 @@ _gt_repair_stack_drift() {
 
   # If our open PRs are already free of stack membership, just relink them.
   if _gt_chain_unstacked $chain; then
-    print -- "→ local chain PRs are already unstacked; relinking"
+    print -- "Local chain PRs are already unstacked; relinking."
   elif [[ -n "$stack_num" ]]; then
-    print -- "→ unstacking GitHub stack #$stack_num (keeps PRs; drops stale stack membership)"
-    if ! gh stack unstack "$stack_num"; then
+    print -- "Unstacking GitHub stack #$stack_num (keeps PRs; drops stale stack membership)."
+    if ! gh stack unstack "$stack_num" >/dev/null 2>&1; then
       if _gt_chain_unstacked $chain; then
         print -- "   (unstack warned, but chain PRs are free — continuing)"
       else
-        print -- "⚠️  gh stack unstack $stack_num failed."
+        print -- "gh stack unstack $stack_num failed."
         print -- "   Retry manually:  gh stack unstack $stack_num && gt ss"
         return 1
       fi
     fi
   else
-    print -- "   Couldn't resolve the GitHub stack number automatically."
+    print -- "Couldn't resolve the GitHub stack number automatically."
     print -- "   Find it on any PR's stack UI, then:  gh stack unstack <number> && gt ss"
     return 1
   fi
 
   trunk=$(_gt_trunk)
-  print -- "→ relinking stack (bottom → top): ${(j: :)chain}"
-  if gh stack link --base "$trunk" -- "${chain[@]}"; then
-    print -- "✅ Stack rebuilt on GitHub without the stale PR(s)."
+  print -- "Relinking stack: ${(j: → :)chain}"
+  if gh stack link --base "$trunk" -- "${chain[@]}" >/dev/null 2>&1; then
+    print -- "Linked stack on GitHub without the stale PR(s)."
     return 0
   fi
-  print -- "⚠️  Relink failed after repair. Bases may still be correct; check with: gh pr view"
+  print -- "Relink failed after repair. Bases may still be correct; check with: gh pr view"
   return 1
+}
+
+# A PR's base is immutable while it belongs to a GitHub stack, so moving a branch
+# out of a stack requires dissolving that stack first (link can't shrink one).
+_gt_detach_pr_from_stack() {
+  local br=$1 owner_repo owner name prn json stack_num
+  local -a others
+  owner_repo=$(_gt_gh_owner_repo) || return 1
+  owner=${owner_repo%%/*}
+  name=${owner_repo#*/}
+  prn=$(gh pr view "$br" --json number -q .number 2>/dev/null) || return 1
+
+  json=$(gh api graphql -f query='
+    query($owner:String!,$name:String!,$number:Int!){
+      repository(owner:$owner,name:$name){
+        pullRequest(number:$number){
+          stack { number entries(first:50){ nodes { pullRequest { number state headRefName } } } }
+        }
+      }
+    }' -F owner="$owner" -F name="$name" -F number="$prn" 2>/dev/null) || return 1
+
+  stack_num=$(print -r -- "$json" | jq -r '.data.repository.pullRequest.stack.number // empty')
+  [[ -n "$stack_num" ]] || return 0
+
+  others=(${(f)"$(print -r -- "$json" | jq -r --argjson me "$prn" '
+    .data.repository.pullRequest.stack.entries.nodes[].pullRequest
+    | select(.number != $me and .state == "OPEN")
+    | "#\(.number) \(.headRefName)"')"})
+
+  print -- "'$br' left stack #$stack_num locally; dissolving it on GitHub so the base can change."
+  (( ${#others} )) && {
+    print -- "   also unstacked: ${(j:, :)others}"
+    print -- "   (re-run 'gt ss' from those branches to relink them)"
+  }
+  gh stack unstack "$stack_num" >/dev/null 2>&1
+  [[ -z "$(_gt_pr_stack_number "$br" 2>/dev/null)" ]]
 }
 
 _gt_submit_fallback_prs() {
@@ -1024,21 +1164,34 @@ _gt_submit_fallback_prs() {
     if gh pr view "$br" >/dev/null 2>&1; then
       out=$(gh pr edit "$br" --base "$base" 2>&1)
       rc=$?
+      if (( rc != 0 )) && print -r -- "$out" | grep -q 'part of a stack'; then
+        if _gt_detach_pr_from_stack "$br"; then
+          out=$(gh pr edit "$br" --base "$base" 2>&1)
+          rc=$?
+        fi
+      fi
       if (( rc == 0 )); then
         (( publish )) && { gh pr ready "$br" >/dev/null 2>&1 || true; }
-        print -- "↻ updated PR for $br (base $base)"
+        print -- "Updated PR for $br (base $base)."
       elif print -r -- "$out" | grep -q 'part of a stack'; then
-        print -- "⚠️  $br: PR belongs to a GitHub stack — its base can't be set with 'gh pr edit'."
+        print -- "$br: still in a GitHub stack — remove it with 'gh stack modify', then: gt ss"
         failed=1
       else
-        print -- "⚠️  $br: could not set base to '$base' — $(print -r -- "$out" | head -n1)"
+        print -- "$br: could not set base to '$base' — $(print -r -- "$out" | head -n1)"
         failed=1
       fi
     else
+      local created
       if (( publish )); then
-        gh pr create --head "$br" --base "$base" --fill || failed=1
+        created=$(gh pr create --head "$br" --base "$base" --fill 2>&1)
       else
-        gh pr create --head "$br" --base "$base" --fill --draft || failed=1
+        created=$(gh pr create --head "$br" --base "$base" --fill --draft 2>&1)
+      fi
+      if (( $? == 0 )); then
+        print -- "Created PR for $br: $(print -r -- "$created" | tail -n1)"
+      else
+        print -r -- "$created" | tail -n 5 >&2
+        failed=1
       fi
     fi
   done
@@ -1089,20 +1242,27 @@ _gt_submit() {
     return $GT_EX_ERR
   }
 
-  local br lease
+  local br lease push_out
   for br in $chain; do
-    print -- "→ pushing $br"
     # Lease against the remote-tracking ref explicitly. Bare --force-with-lease
     # implies --force-if-includes, which needs a reflog for refs/remotes/origin/<br>;
     # fetch doesn't always write one, and a missing reflog is an automatic reject.
     if lease=$(git rev-parse --verify --quiet "refs/remotes/origin/$br"); then
-      git push -u --force-with-lease="$br:$lease" origin "$br" || {
-        _gt_err "   rejected — remote moved. Run 'gt sync' then retry."
+      push_out=$(git push -u --force-with-lease="$br:$lease" origin "$br" 2>&1)
+      if (( $? != 0 )); then
+        print -r -- "$push_out" | tail -n 5 >&2
+        _gt_err "Push of $br rejected — remote moved. Run 'gt sync' then retry."
+        return $GT_EX_ERR
+      fi
+    else
+      push_out=$(git push -u origin "$br" 2>&1) || {
+        print -r -- "$push_out" | tail -n 5 >&2
         return $GT_EX_ERR
       }
-    else
-      git push -u origin "$br" || return $GT_EX_ERR
     fi
+    print -n -- "Pushed "
+    _gt_success_ref "$br"
+    print -- "."
   done
 
   if ! command -v gh >/dev/null 2>&1; then
@@ -1114,16 +1274,20 @@ _gt_submit() {
 
   # Prefer GitHub Stacked PRs UI via gh stack link (BYO local tooling)
   if gh stack link --help >/dev/null 2>&1 && (( ${#chain} >= 2 )); then
-    print -- "→ linking GitHub Stack (bottom → top): ${(j: :)chain}"
     local -a link_args=()
     (( publish )) && link_args+=(--open)
     link_args+=(--base "$trunk")
     local link_out link_rc
     link_out=$(gh stack link "${link_args[@]}" -- "${chain[@]}" 2>&1)
     link_rc=$?
-    [[ -n "$link_out" ]] && print -r -- "$link_out"
     if (( link_rc == 0 )); then
-      print -- "✅ Stack linked on GitHub. Open any PR to see the stack map."
+      print -n -- "Linked stack on GitHub ("
+      local i
+      for (( i=1; i<=${#chain}; i++ )); do
+        (( i > 1 )) && print -n -- " → "
+        _gt_success_ref "$chain[$i]"
+      done
+      print -- ")."
       if (( ai )); then
         _gt_ai_fill_prs $chain || return $GT_EX_ERR
       fi
@@ -1137,9 +1301,10 @@ _gt_submit() {
       (( ai )) && _gt_ai_fill_prs $chain
       return $GT_EX_ERR
     fi
-    print -- "⚠️  gh stack link failed — falling back to plain PRs."
+    print -r -- "$link_out" | tail -n 6 >&2
+    print -- "gh stack link failed — falling back to plain PRs."
   elif (( ${#chain} < 2 )); then
-    print -- "(single branch — no stack to link)"
+    :
   else
     print -- "(gh stack not installed — using plain PRs; install: gh extension install github/gh-stack)"
   fi
@@ -1166,26 +1331,45 @@ _gt_pr_state() {
 }
 
 _gt_sync() {
-  local trunk cur rc=0 degraded=0; trunk=$(_gt_trunk); cur=$(_gt_cur)
-  git fetch --prune origin || return $GT_EX_ERR
+  local trunk cur rc=0 degraded=0 before after; trunk=$(_gt_trunk); cur=$(_gt_cur)
+  print -n -- "🌲 Pulling "
+  _gt_branch_ref "$trunk"
+  print -- " from remote..."
+  if ! _gt_quiet git fetch --prune origin; then
+    _gt_err "Failed to fetch from origin."
+    return $GT_EX_ERR
+  fi
   # A trunk that won't fast-forward (someone committed straight to it) is not a
   # reason to skip the prune and restack — those still do useful work. Warn, carry
   # on, and remember it so the final status tells a scripted caller that the sync
   # was not complete.
-  if ! git checkout "$trunk"; then
+  if ! git checkout -q "$trunk"; then
     _gt_err "⚠️  gt sync: could not check out '$trunk' — skipping the trunk fast-forward."
     degraded=1
-  elif ! git merge --ff-only "origin/$trunk"; then
-    _gt_err "⚠️  gt sync: '$trunk' is not a fast-forward of 'origin/$trunk' — left as-is."
-    _gt_err "  Reconcile it yourself (git rebase / git merge / git push), then re-run gt sync."
-    degraded=1
+  else
+    before=$(git rev-parse "$trunk")
+    if git merge --ff-only "origin/$trunk" >/dev/null 2>&1; then
+      after=$(git rev-parse "$trunk")
+      if [[ "$before" == "$after" ]]; then
+        _gt_branch_ref "$trunk"
+        print -- " already up to date."
+      else
+        _gt_branch_ref "$trunk"
+        print -n -- " fast-forwarded to "
+        _gt_success_ref "$after"
+        print -- "."
+      fi
+    else
+      _gt_err "⚠️  gt sync: '$trunk' is not a fast-forward of 'origin/$trunk' — left as-is."
+      _gt_err "  Reconcile it yourself (git rebase / git merge / git push), then re-run gt sync."
+      degraded=1
+    fi
   fi
 
+  print -- "🧹 Checking if any branches have been merged/closed and can be deleted..."
   local finished=() b st
   local -A why
-  for b in ${(f)"$(_gt_branches)"}; do
-    [[ "$b" == "$trunk" ]] && continue
-    [[ -z "$(git config --get branch.$b.gtparent)" ]] && continue
+  for b in ${(f)"$(_gt_tracked_branches)"}; do
     st=$(_gt_pr_state "$b")
     if [[ "$st" == MERGED || "$st" == CLOSED ]]; then
       finished+=("$b")
@@ -1198,29 +1382,37 @@ _gt_sync() {
 
   for b in $finished; do
     local newp c
-    newp=$(git config --get branch.$b.gtparent 2>/dev/null)
+    newp=$(_gt_parent_of "$b")
     while [[ -n "$newp" ]] && _gt_in_list "$newp" $finished; do
-      newp=$(git config --get branch.$newp.gtparent 2>/dev/null)
+      newp=$(_gt_parent_of "$newp")
     done
     [[ -z "$newp" ]] && newp=$trunk
     for c in ${(f)"$(_gt_children "$b")"}; do
       _gt_in_list "$c" $finished && continue
       git config branch.$c.gtparent "$newp"
-      git config branch.$c.gtbase "$(git rev-parse "$newp")"
+      # Keep the fork point recorded against the merged parent: restack needs it
+      # as the `rebase --onto` upstream to replay only $c's own commits. Storing
+      # the new parent's tip here would make the restack a no-op.
+      [[ -n "$(git config --get branch.$c.gtbase 2>/dev/null)" ]] || \
+        git config branch.$c.gtbase "$(git merge-base "$b" "$c" 2>/dev/null)"
     done
     if [[ "$cur" == "$b" ]]; then cur=$trunk; fi
-    git branch -D "$b" 2>/dev/null && print -- "🗑  dropped ${why[$b]} branch '$b'"
+    if git branch -D "$b" >/dev/null 2>&1; then
+      print -n -- "✔ "
+      _gt_success_ref "$b"
+      print -- " is ${why[$b]}. Deleted branch $b"
+    fi
     git config --remove-section branch.$b 2>/dev/null
   done
+  _gt_invalidate_graph
 
-  # Propagate the restack result. This used to be discarded, so a sync that
-  # stopped on a conflict still reported success to whoever called it.
+  _GT_RESTACK_DID=0
+  _GT_RESTACK_SOFT=1
+  _GT_RESTACK_CONFLICTS=()
   _gt_restack_from "$trunk" || rc=$?
-  # GT_EX_CONFLICT is the ONLY result that must not check out: a rebase is still
-  # in progress and the working tree has to stay on the conflicting branch for
-  # `gt continue`. Every other result — including GT_EX_INCOMPLETE, where
-  # _gt_process_queue has already drained the queue and put us back on trunk —
-  # owes the caller the branch they started on.
+  _GT_RESTACK_SOFT=0
+  # Soft sync aborts conflicting rebases, so GT_EX_CONFLICT should not appear
+  # here. Soft conflict summaries return GT_EX_ERR. Incomplete still restores.
   if (( rc == GT_EX_CONFLICT )); then
     return $rc
   fi
@@ -1237,22 +1429,39 @@ _gt_sync() {
 # Graphite's short log prints stack tips first and trunk last.
 _gt_stack_order_from() {
   local node=$1 c
-  for c in ${(f)"$(_gt_children "$node")"}; do
-    _gt_stack_order_from "$c"
+  for c in ${(f)_GT_CHILDREN[$node]}; do
+    [[ -n "$c" ]] && _gt_stack_order_from "$c"
   done
   print -- "$node"
 }
 
-_gt_stack_order() { _gt_stack_order_from "$(_gt_trunk)"; }
+_gt_stack_order() { _gt_load_graph; _gt_stack_order_from "$(_gt_trunk)"; }
 
 _gt_color() {
   local code=$1 text=$2
   if [[ -t 1 && -z "$NO_COLOR" && "$TERM" != dumb ]]; then
-    print -n -- $'\e['"$code"'m'"$text"$'\e[0m'
+    print -n -- $'\e['"$code"'m'"$text"$'\e[39m'
   else
     print -n -- "$text"
   fi
 }
+
+_gt_restacked_message() {
+  print -n -- "Restacked "
+  _gt_color 32 "$1"
+  print -n -- " on "
+  _gt_color 36 "$2"
+  print -- "."
+}
+
+_gt_success_ref() {
+  _gt_color 32 "$1"
+}
+
+_gt_branch_ref() {
+  _gt_color 36 "$1"
+}
+
 
 _gt_print_branch() {
   local branch=$1 cur=$2
@@ -1265,10 +1474,10 @@ _gt_print_branch() {
 }
 
 _gt_ls() {
-  local cur=$(_gt_cur) b
-  for b in ${(f)"$(_gt_stack_order)"}; do
-    _gt_print_branch "$b" "$cur"
-  done
+  local line
+  while IFS= read -r line; do
+    print -r -- "${line#*$'\t'}"
+  done < <(_gt_checkout_rows)
 }
 
 _gt_log() {
@@ -1279,9 +1488,14 @@ _gt_log() {
       git log --graph --oneline --decorate --all "$@"
       ;;
     *)
-      local cur=$(_gt_cur) b json number state title commits subject
+      local cur=$(_gt_cur) b json number state title commits subject line name
+      local -A rows
+      while IFS= read -r line; do
+        name=${line%%$'\t'*}
+        rows[$name]=${line#*$'\t'}
+      done < <(_gt_checkout_rows)
       for b in ${(f)"$(_gt_stack_order)"}; do
-        _gt_print_branch "$b" "$cur"
+        print -r -- "$rows[$b]"
         [[ "$b" == "$(_gt_trunk)" ]] && continue
         commits=$(git rev-list --count "$(git config --get branch.$b.gtparent 2>/dev/null)..$b" 2>/dev/null)
         subject=$(git log -1 --format=%s "$b" 2>/dev/null)
@@ -1340,7 +1554,7 @@ _gt_track() {
       _gt_err "Refusing to create a cycle ('$parent' is already above '$branch')."
       return $GT_EX_ERR
     fi
-    p=$(git config --get branch.$p.gtparent 2>/dev/null)
+    p=$(_gt_parent_of "$p")
   done
 
   base=$(git merge-base "$parent" "$branch" 2>/dev/null)
@@ -1348,6 +1562,7 @@ _gt_track() {
 
   git config branch.$branch.gtparent "$parent" || return $GT_EX_ERR
   git config branch.$branch.gtbase "$base" || return $GT_EX_ERR
+  _gt_invalidate_graph
   print -- "tracked '$branch' with parent '$parent'"
   return $GT_EX_OK
 }
@@ -1357,6 +1572,7 @@ _gt_untrack() {
   [[ -n "$branch" ]] || { _gt_err "Detached HEAD."; return $GT_EX_ERR; }
   git config --unset branch.$branch.gtparent 2>/dev/null
   git config --unset branch.$branch.gtbase 2>/dev/null
+  _gt_invalidate_graph
   print -- "untracked '$branch'"
   return $GT_EX_OK
 }
@@ -1409,7 +1625,7 @@ _gt_up() {
     }
     cur=$target
   done
-  git checkout "$cur"
+  git checkout -q "$cur"
 }
 
 _gt_down() {
@@ -1417,14 +1633,14 @@ _gt_down() {
   [[ "$count" == <-> && "$count" -gt 0 ]] || { _gt_err "Usage: gt down [steps]"; return $GT_EX_ERR; }
   cur=$(_gt_cur)
   for (( i=1; i<=count; i++ )); do
-    parent=$(git config --get branch.$cur.gtparent 2>/dev/null)
+    parent=$(_gt_parent_of "$cur")
     [[ -n "$parent" ]] || {
       print -- "Already at the bottom of the stack."
       return $GT_EX_ERR
     }
     cur=$parent
   done
-  git checkout "$cur"
+  git checkout -q "$cur"
 }
 
 _gt_top() {
@@ -1437,7 +1653,7 @@ _gt_top() {
     cur=$target
   done
   [[ "$cur" != "$(_gt_cur)" ]] || { print -- "Already at the top of the stack."; return $GT_EX_ERR; }
-  git checkout "$cur"
+  git checkout -q "$cur"
 }
 
 _gt_bottom() {
@@ -1448,61 +1664,71 @@ _gt_bottom() {
     (( rc == 0 )) || { print -- "No stack above trunk."; return $GT_EX_ERR; }
   else
     while true; do
-      parent=$(git config --get branch.$cur.gtparent 2>/dev/null)
+      parent=$(_gt_parent_of "$cur")
       [[ -z "$parent" || "$parent" == "$trunk" ]] && break
       cur=$parent
     done
   fi
   [[ "$cur" != "$(_gt_cur)" ]] || { print -- "Already at the bottom of the stack."; return $GT_EX_ERR; }
-  git checkout "$cur"
+  git checkout -q "$cur"
 }
 
 _gt_tracked_branches() {
   local b trunk; trunk=$(_gt_trunk)
-  for b in ${(f)"$(_gt_branches)"}; do
+  _gt_load_graph
+  for b in ${(k)_GT_PARENT}; do
     [[ "$b" == "$trunk" ]] && continue
-    [[ -n "$(git config --get branch.$b.gtparent 2>/dev/null)" ]] && print -- "$b"
+    print -- "$b"
   done
 }
 
 _gt_checkout_rows() {
-  local cur trunk b node parent root marker style prefix segment
+  local cur trunk b node parent root marker style prefix segment suffix
   local column i
-  local -a colors=(32 33 31 35 34 36)
+  # Graphite 1.8.6's exact ANSI-256 stack palette.
+  local -a colors=("38;5;81" "38;5;114" "38;5;107" "38;5;220" "38;5;215" "38;5;210")
   local -a roots
   local -A stack_columns stack_colors
+  _gt_load_graph
   cur=$(_gt_cur)
   trunk=$(_gt_trunk)
-  roots=(${(f)"$(_gt_children "$trunk")"})
+  roots=(${(f)_GT_CHILDREN[$trunk]})
 
   for (( i=1; i<=${#roots}; i++ )); do
     stack_columns[$roots[$i]]=$i
     stack_colors[$roots[$i]]=$colors[$(( (i - 1) % ${#colors} + 1 ))]
   done
-
   for b in ${(f)"$(_gt_stack_order)"}; do
     if [[ "$b" == "$trunk" ]]; then
       prefix=""
-      for (( i=1; i<=${#roots}; i++ )); do
-        if [[ -z "$NO_COLOR" && "$TERM" != dumb ]]; then
-          printf -v segment '\e[%sm┴\e[36m─\e[0m' "$stack_colors[$roots[$i]]"
-        else
-          segment="┴─"
-        fi
-        prefix+=$segment
-      done
       [[ "$b" == "$cur" ]] && marker=◉ || marker=◯
-      if [[ -z "$NO_COLOR" && "$TERM" != dumb ]]; then
-        printf '%s\t%s\e[1;36m%s  %s\e[0m\n' "$b" "$prefix" "$marker" "$b"
+      if (( ${#roots} )); then
+        if [[ -z "$NO_COLOR" && "$TERM" != dumb ]]; then
+          printf -v prefix '\e[%sm%s─\e[39m' "$stack_colors[$roots[1]]" "$marker"
+        else
+          prefix="${marker}─"
+        fi
+        for (( i=2; i<=${#roots}; i++ )); do
+          (( i == ${#roots} )) && segment="┘" || segment="┴─"
+          if [[ -z "$NO_COLOR" && "$TERM" != dumb ]]; then
+            printf -v segment '\e[%sm%s\e[39m' "$stack_colors[$roots[$i]]" "$segment"
+          fi
+          prefix+=$segment
+        done
       else
-        printf '%s\t%s%s  %s\n' "$b" "$prefix" "$marker" "$b"
+        prefix=$marker
+      fi
+      if [[ -z "$NO_COLOR" && "$TERM" != dumb ]]; then
+        printf '%s\t%s  \e[38;5;81m%s\e[39m\n' "$b" "$prefix" "$b"
+      else
+        printf '%s\t%s  %s\n' "$b" "$prefix" "$b"
       fi
       continue
     fi
 
     node=$b
     while [[ "$node" != "$trunk" ]]; do
-      parent=$(git config --get branch.$node.gtparent 2>/dev/null)
+      parent=$_GT_PARENT[$node]
       [[ -n "$parent" ]] || break
       [[ "$parent" == "$trunk" ]] && break
       node=$parent
@@ -1519,13 +1745,14 @@ _gt_checkout_rows() {
         prefix+="│ "
       fi
     done
+    suffix=""
+    for (( i=column; i<=${#roots}; i++ )); do suffix+="  "; done
     [[ "$b" == "$cur" ]] && marker=◉ || marker=◯
-    [[ "$b" == "$cur" ]] && style="1;$style"
 
     if [[ -z "$NO_COLOR" && "$TERM" != dumb ]]; then
-      printf '%s\t%s\e[%sm%s  %s\e[0m\n' "$b" "$prefix" "$style" "$marker" "$b"
+      printf '%s\t%s\e[%sm%s%s%s\e[39m\n' "$b" "$prefix" "$style" "$marker" "$suffix" "$b"
     else
-      printf '%s\t%s%s  %s\n' "$b" "$prefix" "$marker" "$b"
+      printf '%s\t%s%s%s%s\n' "$b" "$prefix" "$marker" "$suffix" "$b"
     fi
   done
 }
@@ -1533,11 +1760,12 @@ _gt_checkout_rows() {
 _gt_checkout() {
   local target=$1
   if [[ -n "$target" ]]; then
-    git checkout "$target"
+    git checkout -q "$target"
     return $?
   fi
 
   local -a tracked
+  _gt_load_graph
   tracked=(${(f)"$(_gt_stack_order)"})
   (( ${#tracked} )) || {
     _gt_err "No tracked stack branches. Use: gt co <branch>  or  gt track"
@@ -1562,7 +1790,7 @@ _gt_checkout() {
       --pointer='❯' --prompt='? Checkout a branch (autocomplete or arrow keys) › ')
     [[ -n "$target" ]] || return $GT_EX_ERR
     target=${target%%$'\t'*}
-    git checkout "$target"
+    git checkout -q "$target"
     return $?
   fi
 
@@ -1579,7 +1807,7 @@ _gt_checkout() {
     print -- "Cancelled."
     return $GT_EX_ERR
   }
-  git checkout "$tracked[$choice]"
+  git checkout -q "$tracked[$choice]"
 }
 
 # ---------------------------------------------------------------------------
@@ -1588,6 +1816,10 @@ _gt_checkout() {
 
 gt() {
   local cmd=$1; shift 2>/dev/null
+  _gt_invalidate_graph
+  _GT_RESTACK_SOFT=0
+  _GT_RESTACK_CONFLICTS=()
+  _GT_RESTACK_DID=0
   case "$cmd" in
     c|create)    _gt_create "$@" ;;
     m|modify)    _gt_modify "$@" ;;
@@ -1604,7 +1836,7 @@ gt() {
     down|d)      _gt_down "$@" ;;
     top|t)       _gt_top "$@" ;;
     bottom|b)    _gt_bottom "$@" ;;
-    trunk)       git checkout "$(_gt_trunk)" ;;
+    trunk)       git checkout -q "$(_gt_trunk)" ;;
     co|checkout) _gt_checkout "$@" ;;
     squash|sq)   _gt_squash "$@" ;;
     fold)        _gt_fold "$@" ;;
