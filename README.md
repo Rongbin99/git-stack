@@ -30,7 +30,7 @@ The installer will:
 2. Symlink `~/.local/bin/gt` → the installed `git-stack.zsh` (the executable, for scripts and agents)
 3. Add a sourced block to `~/.zshrc`
 4. Check deps (`zsh`, `git`, `gh`, `jq`, `fzf`, `claude`)
-5. Offer to install the `gh stack` extension
+5. Offer to install `fzf` and the `gh stack` extension
 6. **Prompt you to log in to Claude** (`claude auth login`) so `gt ss --ai` works
 
 Then:
@@ -86,7 +86,7 @@ curl -fsSL https://raw.githubusercontent.com/bryanwonggy/git-stack/main/install.
 | git | yes | |
 | [gh](https://cli.github.com/) | yes | submit / sync / PR state |
 | [jq](https://jqlang.github.io/jq/) | for `--ai` | |
-| [fzf](https://github.com/junegunn/fzf) | optional | nicer `gt co` picker |
+| [fzf](https://github.com/junegunn/fzf) | recommended | fuzzy `gt co` picker; without it you get a numbered list |
 | [Claude Code](https://claude.ai/code) | for `--ai` | run `claude auth login` |
 | [gh-stack](https://github.com/github/gh-stack) | optional | GitHub Stack UI (org preview) |
 

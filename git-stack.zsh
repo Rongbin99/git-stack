@@ -1798,20 +1798,27 @@ _gt_checkout() {
     return $?
   fi
 
-  # Simple numbered picker
-  local i=1 choice
+  # Numbered picker: same coloured stack graph as the fzf path, since fzf is
+  # optional and most installs without it were getting bare branch names.
+  local -a names displays
+  local line i choice
+  while IFS= read -r line; do
+    names+=("${line%%$'\t'*}")
+    displays+=("${line#*$'\t'}")
+  done < <(_gt_checkout_rows)
+  (( ${#names} )) || { names=($tracked); displays=($tracked) }
+
   print -- "Tracked stack branches:"
-  for target in $tracked; do
-    print -- "  $i) $target"
-    (( i++ ))
+  for (( i=1; i<=${#names}; i++ )); do
+    printf '  %d) %s\n' "$i" "$displays[$i]"
   done
-  print -n -- "Checkout [1-$(( ${#tracked} ))]: "
+  print -n -- "Checkout [1-${#names}]: "
   read -r choice
-  [[ "$choice" == <-> && choice -ge 1 && choice -le ${#tracked} ]] || {
+  [[ "$choice" == <-> && choice -ge 1 && choice -le ${#names} ]] || {
     print -- "Cancelled."
     return $GT_EX_ERR
   }
-  git checkout -q "$tracked[$choice]"
+  git checkout -q "$names[$choice]"
 }
 
 # ---------------------------------------------------------------------------

@@ -187,8 +187,16 @@ check_deps() {
   need_cmd git  "required (xcode-select --install / brew install git)" || missing=1
   need_cmd gh   "required for submit/sync (brew install gh)" || missing=1
   need_cmd jq   "required for gt ss --ai (brew install jq)" || true
-  need_cmd fzf  "optional, for gt co picker (brew install fzf)" || true
+  need_cmd fzf  "recommended — without it gt co falls back to a numbered list (brew install fzf)" || true
   need_cmd claude "required for gt ss --ai — install Claude Code: https://claude.ai/code" || true
+
+  if ! command -v fzf >/dev/null 2>&1 && command -v brew >/dev/null 2>&1 && [[ -t 0 ]]; then
+    read -r -p "  Install fzf now for the fuzzy gt co picker? [Y/n] " ans
+    ans=${ans:-Y}
+    if [[ "$ans" =~ ^[Yy]$ ]]; then
+      brew install fzf || warn "fzf install failed — gt co will use the numbered picker"
+    fi
+  fi
 
   if command -v gh >/dev/null 2>&1; then
     if gh stack link --help >/dev/null 2>&1; then

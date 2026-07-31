@@ -367,6 +367,17 @@ if [[ -n "$PYTHON" ]]; then
   [[ "$(g rev-parse --abbrev-ref HEAD)" != main ]] && pass "pty: picker checked a branch out" \
     || fail "pty: picker did not change branch"
 
+  # The numbered fallback draws the same coloured graph as the fzf picker;
+  # fzf is optional, so installs without it were getting bare branch names.
+  g checkout -q main
+  _out=$(GT_PTY_INPUT=$'1\n' PATH="$BARE_PATH" TERM=xterm-256color \
+    env -u NO_COLOR "$PYTHON" "$REPO/test/pty_run.py" "$TESTREPO" "$BIN/gt" co 2>&1) \
+    && _rc=0 || _rc=$?
+  assert_rc 0 "pty: numbered picker runs without fzf"
+  [[ "$_out" == *$'\e['38\;5\;* ]] && pass "pty: numbered picker keeps the stack colours" \
+    || fail "pty: numbered picker lost its colour"
+  assert_has "◯" "pty: numbered picker draws the stack graph"
+
   g checkout -q main
   run_pty_nofzf $'99\n' co
   assert_rc 1 "pty: an out-of-range choice cancels"
