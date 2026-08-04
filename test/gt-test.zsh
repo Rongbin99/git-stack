@@ -559,7 +559,10 @@ group "-n/--no-verify skips commit hooks on gt c and gt m"
 # ---------------------------------------------------------------------------
 
 # A pre-commit hook that always fails blocks a normal commit; -n must bypass it.
+# Pin core.hooksPath so a developer's global hooksPath cannot mask the hook and
+# make the test pass vacuously.
 fixture_new
+g config core.hooksPath .git/hooks
 printf '#!/bin/sh\nexit 1\n' > "$TESTREPO/.git/hooks/pre-commit"
 chmod +x "$TESTREPO/.git/hooks/pre-commit"
 
@@ -573,6 +576,14 @@ assert_branch bypass "exec: 'gt c -n' created and switched to the branch"
 _out=$(g log -1 --format=%s); _rc=0
 assert_has "hook bypassed" "exec: 'gt c -n' committed despite the hook"
 
+# Combined git-style bundle: -anm "msg" must set all + no-verify + message.
+print -- HOOKED_BUNDLE > "$TESTREPO/shared.txt"
+run_exec c bundled -anm "bundled flags"
+assert_rc 0 "exec: 'gt c -anm' bundles -a -n -m past the hook"
+assert_branch bundled "exec: 'gt c -anm' created and switched to the branch"
+_out=$(g log -1 --format=%s); _rc=0
+assert_has "bundled flags" "exec: 'gt c -anm' applied the message"
+
 # gt m amend also honours --no-verify.
 print -- HOOKED_MORE >> "$TESTREPO/shared.txt"
 run_exec m -a
@@ -580,6 +591,16 @@ assert_rc 1 "exec: 'gt m' amend is blocked by the failing hook"
 
 run_exec m -a --no-verify
 assert_rc 0 "exec: 'gt m --no-verify' amends past the hook"
+
+# gt m -c (new commit) path is threaded too: blocked without -n, ok with it.
+print -- HOOKED_NEWC >> "$TESTREPO/shared.txt"
+run_exec m -c -a -m "new commit blocked"
+assert_rc 1 "exec: 'gt m -c' new commit is blocked by the failing hook"
+
+run_exec m -c -a -m "new commit bypassed" -n
+assert_rc 0 "exec: 'gt m -c -n' writes a new commit past the hook"
+_out=$(g log -1 --format=%s); _rc=0
+assert_has "new commit bypassed" "exec: 'gt m -c -n' applied the message"
 
 # ---------------------------------------------------------------------------
 group "restack exit codes"

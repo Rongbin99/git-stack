@@ -450,39 +450,45 @@ _gt_parse_flags() {
   _gt_msg_set=0
   _gt_no_verify=0
   _gt_pos=()
-  local a
+  local a bundle rest i ch
   while (( $# )); do
     a=$1
     case "$a" in
-      -a|--all) _gt_all=1; shift ;;
-      -c|--create) _gt_newc=1; shift ;;
-      -n|--no-verify) _gt_no_verify=1; shift ;;
-      -m|--message)
+      --all) _gt_all=1; shift ;;
+      --create) _gt_newc=1; shift ;;
+      --no-verify) _gt_no_verify=1; shift ;;
+      --message)
         (( $# >= 2 )) || { _gt_err "$a requires a message"; return $GT_EX_ERR; }
         _gt_msg=$2; _gt_msg_set=1; shift 2 ;;
-      -m*)
-        _gt_msg=${a#-m}; _gt_msg_set=1; shift ;;
       --message=*)
         _gt_msg=${a#--message=}; _gt_msg_set=1; shift ;;
-      -am|--all-message)
-        _gt_all=1
-        (( $# >= 2 )) || { _gt_err "-am requires a message"; return $GT_EX_ERR; }
-        _gt_msg=$2; _gt_msg_set=1; shift 2 ;;
-      -am*)
-        _gt_all=1; _gt_msg=${a#-am}; _gt_msg_set=1; shift ;;
-      -ma|--message-all)
-        _gt_all=1
-        (( $# >= 2 )) || { _gt_err "-ma requires a message"; return $GT_EX_ERR; }
-        _gt_msg=$2; _gt_msg_set=1; shift 2 ;;
-      -ma*)
-        _gt_all=1; _gt_msg=${a#-ma}; _gt_msg_set=1; shift ;;
-      -acm|-amc|-cam|-cma|-mac|-mca)
-        _gt_all=1; _gt_newc=1
-        (( $# >= 2 )) || { _gt_err "$a requires a message"; return $GT_EX_ERR; }
-        _gt_msg=$2; _gt_msg_set=1; shift 2 ;;
       --) shift; _gt_pos+=("$@"); break ;;
-      -*)
-        _gt_err "unknown flag: $a"; return $GT_EX_ERR ;;
+      --*) _gt_err "unknown flag: $a"; return $GT_EX_ERR ;;
+      -?*)
+        # A bundle of single-char short flags in any order: a(ll) c(reate)
+        # n(o-verify) m(essage) — so -anm "msg", -nam"msg", -cm etc. all work
+        # like git. 'm' is terminal: it takes the rest of the bundle as its
+        # value, or the next argument when it ends the bundle.
+        bundle=${a#-}
+        for (( i = 1; i <= ${#bundle}; i++ )); do
+          ch=${bundle[i]}
+          case "$ch" in
+            a) _gt_all=1 ;;
+            c) _gt_newc=1 ;;
+            n) _gt_no_verify=1 ;;
+            m)
+              rest=${bundle[i+1,-1]}
+              if [[ -n "$rest" ]]; then
+                _gt_msg=$rest; _gt_msg_set=1
+              else
+                (( $# >= 2 )) || { _gt_err "-m requires a message"; return $GT_EX_ERR; }
+                _gt_msg=$2; _gt_msg_set=1; shift
+              fi
+              break ;;
+            *) _gt_err "unknown flag: -$ch"; return $GT_EX_ERR ;;
+          esac
+        done
+        shift ;;
       *)
         _gt_pos+=("$a"); shift ;;
     esac
