@@ -39,9 +39,9 @@
 #   5  incomplete — restack ran but skipped branches with broken metadata
 #
 # Commands:
-#   gt c [name] [-a] -m "msg"     create a branch stacked on current + commit
+#   gt c [name] [-a] [-n] -m "msg"  create a branch stacked on current + commit
 #   gt c -am "msg"                same (git-style combined -a -m)
-#   gt m [-a] [-c] [-m "msg"]     modify current (amend, or -c new commit) then restack
+#   gt m [-a] [-c] [-n] [-m "msg"]  modify current (amend, or -c new commit) then restack
 #   gt ss [-p] [--ai]             push + link as GitHub Stack (-p ready, --ai Claude copy)
 #   gt sync                       fetch, ff trunk, drop merged/closed, restack
 #   gt restack [-u|-d|-o]         rebase onto current parents (Graphite-compatible)
@@ -442,12 +442,13 @@ _gt_slug() {
   print -- "${1:l}" | sed -E 's/[^a-z0-9]+/_/g; s/^_+//; s/_+$//; s/_+/_/g' | cut -c1-60
 }
 
-# Parse Graphite/git-style flags into globals: _gt_all _gt_newc _gt_msg _gt_msg_set _gt_pos
+# Parse Graphite/git-style flags into globals: _gt_all _gt_newc _gt_msg _gt_msg_set _gt_no_verify _gt_pos
 _gt_parse_flags() {
   _gt_all=0
   _gt_newc=0
   _gt_msg=""
   _gt_msg_set=0
+  _gt_no_verify=0
   _gt_pos=()
   local a
   while (( $# )); do
@@ -455,6 +456,7 @@ _gt_parse_flags() {
     case "$a" in
       -a|--all) _gt_all=1; shift ;;
       -c|--create) _gt_newc=1; shift ;;
+      -n|--no-verify) _gt_no_verify=1; shift ;;
       -m|--message)
         (( $# >= 2 )) || { _gt_err "$a requires a message"; return $GT_EX_ERR; }
         _gt_msg=$2; _gt_msg_set=1; shift 2 ;;
@@ -537,9 +539,10 @@ _gt_create() {
   fi
 
   git checkout -q -b "$name" || return $GT_EX_ERR
+  local -a nv=(); (( _gt_no_verify )) && nv=(--no-verify)
   local wanted_commit=0
   if (( _gt_msg_set )); then
-    if ! git commit -q -m "$_gt_msg"; then
+    if ! git commit $nv -q -m "$_gt_msg"; then
       print -- "(no commit — branch '$name' created empty; add changes and 'gt m' later)"
       # Passing -m states an intent to commit, so producing no commit failed that
       # intent and must not report success. The branch and its metadata are still
@@ -547,7 +550,7 @@ _gt_create() {
       wanted_commit=1
     fi
   else
-    if ! git commit; then
+    if ! git commit $nv; then
       print -- "(no commit — branch '$name' created; add changes and 'gt m' later)"
     fi
   fi
@@ -575,12 +578,13 @@ _gt_modify() {
 
   (( _gt_all )) && git add -A
 
+  local -a nv=(); (( _gt_no_verify )) && nv=(--no-verify)
   local cur; cur=$(_gt_cur)
   if (( _gt_newc )); then
     if (( _gt_msg_set )); then
-      git commit -m "$_gt_msg" || return $GT_EX_ERR
+      git commit $nv -m "$_gt_msg" || return $GT_EX_ERR
     else
-      git commit || return $GT_EX_ERR
+      git commit $nv || return $GT_EX_ERR
     fi
   else
     if git diff --cached --quiet; then
@@ -590,9 +594,9 @@ _gt_modify() {
     # The amend paths below both pass -m or --no-edit, so neither opens an
     # editor and both are safe without a TTY.
     if (( _gt_msg_set )); then
-      git commit --amend -m "$_gt_msg" || return $GT_EX_ERR
+      git commit $nv --amend -m "$_gt_msg" || return $GT_EX_ERR
     else
-      git commit --amend --no-edit || return $GT_EX_ERR
+      git commit $nv --amend --no-edit || return $GT_EX_ERR
     fi
   fi
   _gt_restack_from "$cur"
@@ -2007,8 +2011,8 @@ gt() {
       cat <<EOF
 gt — Graphite-lite + GitHub Stack UI (trunk=$(_gt_trunk))
 
-  gt c [name] -am "msg"       create stacked branch + commit
-  gt m [-a] [-c] [-m msg]     amend (or -c new commit) + restack upstack
+  gt c [name] -am "msg"       create stacked branch + commit (-n skip hooks)
+  gt m [-a] [-c] [-m msg]     amend (or -c new commit) + restack upstack (-n skip hooks)
   gt submit [-p] [--ai]       submit current branch and downstack
   gt ss [-p] [--ai]           submit the whole stack (-p ready, --ai Claude copy)
   gt sync                     fetch trunk, drop merged/closed, restack

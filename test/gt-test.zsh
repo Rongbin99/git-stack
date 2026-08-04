@@ -555,6 +555,33 @@ assert_rc 1 "exec: 'gt m' with nothing staged errors"
 assert_has "No staged changes" "exec: 'gt m' explains"
 
 # ---------------------------------------------------------------------------
+group "-n/--no-verify skips commit hooks on gt c and gt m"
+# ---------------------------------------------------------------------------
+
+# A pre-commit hook that always fails blocks a normal commit; -n must bypass it.
+fixture_new
+printf '#!/bin/sh\nexit 1\n' > "$TESTREPO/.git/hooks/pre-commit"
+chmod +x "$TESTREPO/.git/hooks/pre-commit"
+
+print -- HOOKED > "$TESTREPO/shared.txt"
+run_exec c blocked -a -m "should be blocked"
+assert_rc 1 "exec: 'gt c' is blocked by a failing pre-commit hook"
+
+run_exec c bypass -a -m "hook bypassed" -n
+assert_rc 0 "exec: 'gt c -n' skips the failing hook"
+assert_branch bypass "exec: 'gt c -n' created and switched to the branch"
+_out=$(g log -1 --format=%s); _rc=0
+assert_has "hook bypassed" "exec: 'gt c -n' committed despite the hook"
+
+# gt m amend also honours --no-verify.
+print -- HOOKED_MORE >> "$TESTREPO/shared.txt"
+run_exec m -a
+assert_rc 1 "exec: 'gt m' amend is blocked by the failing hook"
+
+run_exec m -a --no-verify
+assert_rc 0 "exec: 'gt m --no-verify' amends past the hook"
+
+# ---------------------------------------------------------------------------
 group "restack exit codes"
 # ---------------------------------------------------------------------------
 
